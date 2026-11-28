@@ -1,4 +1,4 @@
-//! The guest's agent. It runs in the guest as root, started by systemd, and does there what the
+//! The guest's agent. It runs in the guest as root, started by systemd or launchd, and does there what the
 //! host asks for over the machine's socket device: runs commands, copies files, connects to
 //! ports, and says how the guest is doing.
 //!
@@ -17,7 +17,6 @@ mod job;
 mod mount;
 mod serve;
 mod system;
-#[cfg(target_os = "linux")]
 mod vsock;
 
 use std::io::{BufWriter, Write};
@@ -97,13 +96,14 @@ fn listen(path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "linux")]
 fn serve_socket_device() -> ExitCode {
     use std::time::Duration;
 
     // An agent that ended while the file system was frozen left it so.
+    #[cfg(target_os = "linux")]
     freeze::thaw();
     // Off the way of the host's first connections, which may be what mounts them anyway.
+    #[cfg(target_os = "linux")]
     std::thread::spawn(mount::restore);
     let agent = Arc::new(Agent::new());
     // The socket device's driver may not be there yet this early in the system's start.
@@ -137,12 +137,4 @@ fn serve_socket_device() -> ExitCode {
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn serve_socket_device() -> ExitCode {
-    eprintln!(
-        "The agent listens on a socket device only in Linux. `agent listen <path>` listens on a Unix socket."
-    );
-    ExitCode::from(2)
 }

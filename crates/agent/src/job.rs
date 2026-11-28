@@ -291,3 +291,32 @@ pub fn run_self(stream: UnixStream, program: &Path, arguments: &[&str], user: St
     };
     run(stream, &exec);
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_accounts_keeps_the_requested_program_and_its_environment() {
+        let exec = Exec {
+            arguments: vec!["/a-missing-svm-test-program".into(), "argument".into()],
+            user: "nobody".into(),
+            directory: Some("/".into()),
+            environment: [("SVM_TEST_VALUE".into(), "private value".into())].into(),
+            timeout: None,
+        };
+        let mut command = command(&exec).unwrap();
+        assert_eq!(command.get_program(), "/a-missing-svm-test-program");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["argument"]);
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "SVM_TEST_VALUE" && v == Some("private value".as_ref()))
+        );
+        // Root inside a guest can exercise the credential change. Running this unit test on
+        // the host as a regular developer requires no privilege.
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(command.spawn().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}

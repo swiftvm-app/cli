@@ -58,6 +58,7 @@ fn images_are_listed_with_their_kind() {
     let images = value["images"].as_array().unwrap();
     let debian = images.iter().find(|image| image["id"] == "debian-13").unwrap();
     assert_eq!(debian["kind"], "catalog");
+    assert_eq!(debian["os"], "linux");
     assert_eq!(debian["cached"], false);
     assert!(debian["name"].is_string());
 }
@@ -131,6 +132,10 @@ fn watch_ends_when_nobody_reads() {
 fn progress_is_an_object_named_by_its_step() {
     let lines = [
         (
+            host::Progress::Installing { fraction: 0.5 },
+            json!({"progress": "installing", "fraction": 0.5}),
+        ),
+        (
             host::Progress::Downloading {
                 received: 1,
                 total: Some(2),
@@ -170,6 +175,7 @@ fn folders_are_shared_and_unshared() {
     std::fs::create_dir_all(&machine).unwrap();
     host::Config {
         version: 2,
+        os: host::GuestOs::Linux,
         id: "0".repeat(32),
         name: "m".into(),
         image: "debian-13".into(),
@@ -243,4 +249,64 @@ fn folders_are_shared_and_unshared() {
     let (_, value) = json(&["list", "--json"]);
     assert_eq!(value["machines"][0]["shares"].as_array().unwrap().len(), 1);
     _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn mac_restore_options_are_routed_to_the_right_guest() {
+    let (failed, result) = run(
+        "linux-ipsw",
+        &["create", "debian-13", "--ipsw", "unused.ipsw", "--json"],
+    );
+    assert_eq!(failed.status.code(), Some(2));
+    assert_eq!(result["error"]["code"], "invalid-argument");
+
+    let store = folder("failed-restore");
+    let (_, images) = run("mac-images", &["images", "--json"]);
+    let supported = images["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|image| image["id"] == "macos");
+    let path = store.join("missing.ipsw");
+    let failed = command(
+        &store,
+        &["create", "macos", "--ipsw", path.to_str().unwrap(), "--json"],
+    )
+    .output()
+    .unwrap();
+    assert!(!failed.status.success());
+    let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        result["error"]["code"],
+        if supported { "io" } else { "unsupported" }
+    );
+    let machines = store.join("home/machines");
+    if machines.exists() {
+        assert_eq!(std::fs::read_dir(machines).unwrap().count(), 0);
+    }
+    std::fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
+fn legacy_settings_boot_as_linux_and_refuse_a_native_mac_window() {
+    let store = folder("legacy-os");
+    let machine = store.join("home/machines/old");
+    std::fs::create_dir_all(&machine).unwrap();
+    let config = json!({
+        "version": 1, "id": "old", "image": "debian-13", "name": "old", "arch": "arm64",
+        "cpus": 2, "memory": 1073741824, "disk": {"file": "disk.raw", "format": "raw", "size": 1048576},
+        "mac_address": "02:00:00:00:00:01", "user": "dev", "created": 0
+    });
+    std::fs::write(machine.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let info = command(&store, &["info", "old", "--json"]).output().unwrap();
+    assert!(info.status.success());
+    let info: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["machine"]["os"], "linux");
+    let start = command(&store, &["start", "old", "--gui", "--json"])
+        .output()
+        .unwrap();
+    assert!(!start.status.success());
+    let result: Value = serde_json::from_slice(&start.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "unsupported");
+    std::fs::remove_dir_all(store).unwrap();
 }

@@ -1,7 +1,7 @@
-//! Builds the guest's agent, a static Linux program for the processor this library is built for,
-//! and hands it to the code as `$OUT_DIR/agent`. Guests have the host's processor.
+//! Builds the Linux guest agent for the host processor, and the Darwin agent on Apple silicon
+//! Mac hosts. The binaries go into OUT_DIR for the host library to embed.
 //!
-//! It is linked with the linker that comes with Rust, so that no C toolchain for Linux is needed.
+//! The static Linux binary is linked with the linker that comes with Rust, so that no C toolchain for Linux is needed.
 //! `CARGO_TARGET_<TARGET>_LINKER` names another one.
 
 use std::path::{Path, PathBuf};
@@ -16,8 +16,6 @@ fn main() {
     }
     // Apart from this build's own, which waits for this script to end.
     let target_directory = root.join("target/agent");
-    let linker = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
-    println!("cargo::rerun-if-env-changed={linker}");
 
     // Of two builds of one version, the later replaces the earlier in guests.
     let built = std::time::SystemTime::now()
@@ -26,12 +24,36 @@ fn main() {
         .as_secs();
     println!("cargo::rustc-env=AGENT_BUILT={built}");
 
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo gives a folder"));
+    build_agent(&root, &target_directory, &target, &out.join("agent"), built, true);
+    if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
+        build_agent(
+            &root,
+            &target_directory,
+            "aarch64-apple-darwin",
+            &out.join("agent-macos"),
+            built,
+            false,
+        );
+    }
+}
+
+fn build_agent(
+    root: &Path,
+    target_directory: &Path,
+    target: &str,
+    destination: &Path,
+    built: u64,
+    musl: bool,
+) {
+    let linker = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
+    println!("cargo::rerun-if-env-changed={linker}");
     let mut command = Command::new(std::env::var_os("CARGO").expect("cargo says where it is"));
     command
-        .current_dir(&root)
-        .args(["build", "--release", "--package", "agent", "--target", &target])
+        .current_dir(root)
+        .args(["build", "--release", "--package", "agent", "--target", target])
         .arg("--target-dir")
-        .arg(&target_directory);
+        .arg(target_directory);
     // What this build was given is for the program it builds, not for the agent.
     for variable in [
         "CARGO_ENCODED_RUSTFLAGS",
@@ -45,7 +67,7 @@ fn main() {
         command.env_remove(variable);
     }
     command.env("AGENT_BUILT", built.to_string());
-    if std::env::var_os(&linker).is_none() {
+    if musl && std::env::var_os(&linker).is_none() {
         command.env(&linker, "rust-lld");
     }
     let status = command.status().expect("cargo can be started");
@@ -54,7 +76,6 @@ fn main() {
             "Couldn't build the guest's agent for {target}. If the target is missing: rustup target add {target}"
         );
     }
-    let built: PathBuf = target_directory.join(&target).join("release/agent");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo gives a folder")).join("agent");
-    std::fs::copy(&built, &out).expect("the agent was built");
+    let built: PathBuf = target_directory.join(target).join("release/agent");
+    std::fs::copy(built, destination).expect("the agent was built");
 }

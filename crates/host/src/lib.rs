@@ -17,6 +17,8 @@ mod iso;
 mod keys;
 mod layers;
 mod lock;
+mod mac_storage;
+mod mac_tools;
 mod paths;
 mod png;
 pub mod process;
@@ -42,7 +44,7 @@ pub use proto::{Error, ErrorCode, Input, NAME, Result, SCREEN_PORT, ScreenSize};
 pub use saved::ImageKind;
 pub use scripts::built_in as setup_scripts;
 pub use shares::{ShareInfo, guest_path as shared_path};
-pub use store::{Automatic, Config, DiskConfig, DiskFormat, Share, Snapshot, Store};
+pub use store::{Automatic, Config, DiskConfig, DiskFormat, GuestOs, Share, Snapshot, Store};
 
 use std::fmt::Display;
 use std::path::Path;
@@ -85,5 +87,7 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String> {
 
 /// The guest's agent, a static Linux program for this computer's processor.
 pub(crate) const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent"));
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) const MAC_AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-macos"));
 /// When it was built, in seconds since 1970.
 pub(crate) const AGENT_BUILT: &str = env!("AGENT_BUILT");

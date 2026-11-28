@@ -14,17 +14,28 @@ fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn socket_type() -> libc::c_int {
+    libc::SOCK_STREAM
+}
+
+#[cfg(target_os = "linux")]
+fn socket_type() -> libc::c_int {
+    libc::SOCK_STREAM | libc::SOCK_CLOEXEC
+}
+
 impl Listener {
     /// Listens on `port`, for connections from anywhere.
     pub fn bind(port: u32) -> io::Result<Self> {
         // Safety: plain system calls, with an address that lives through them.
         unsafe {
-            let socket = OwnedFd::from_raw_fd(checked(libc::socket(
-                libc::AF_VSOCK,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                0,
-            ))?);
+            let socket = OwnedFd::from_raw_fd(checked(libc::socket(libc::AF_VSOCK, socket_type(), 0))?);
             let mut address: libc::sockaddr_vm = std::mem::zeroed();
+            #[cfg(target_os = "macos")]
+            {
+                checked(libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+                address.svm_len = size_of::<libc::sockaddr_vm>() as u8;
+            }
             address.svm_family = libc::AF_VSOCK as libc::sa_family_t;
             address.svm_cid = libc::VMADDR_CID_ANY;
             address.svm_port = port;
@@ -45,21 +56,29 @@ impl Listener {
             let mut address: libc::sockaddr_vm = std::mem::zeroed();
             let mut length = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
             let connection = loop {
-                match checked(libc::accept4(
+                #[cfg(target_os = "linux")]
+                let fd = libc::accept4(
                     self.0.as_raw_fd(),
                     (&raw mut address).cast(),
                     &mut length,
                     libc::SOCK_CLOEXEC,
-                )) {
+                );
+                #[cfg(target_os = "macos")]
+                let fd = libc::accept(self.0.as_raw_fd(), (&raw mut address).cast(), &mut length);
+                match checked(fd) {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     other => break other?,
                 }
             };
+            let connection = OwnedFd::from_raw_fd(connection);
+            #[cfg(target_os = "macos")]
+            checked(libc::fcntl(
+                connection.as_raw_fd(),
+                libc::F_SETFD,
+                libc::FD_CLOEXEC,
+            ))?;
             // A stream socket like any other, for reading, writing and shutting down.
-            Ok((
-                UnixStream::from(OwnedFd::from_raw_fd(connection)),
-                address.svm_cid,
-            ))
+            Ok((UnixStream::from(connection), address.svm_cid))
         }
     }
 }

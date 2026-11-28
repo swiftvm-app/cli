@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::scripts::Script;
-use crate::store::{Store, check_name};
-use crate::{Context, Error, ErrorCode, Result, images, layers};
+use crate::store::{GuestOs, Store, check_name};
+use crate::{Context, Error, ErrorCode, Result, images, layers, mac_storage};
 
 /// What a machine can be created from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +34,9 @@ pub enum ImageKind {
 pub(crate) struct SavedImage {
     pub name: String,
     pub kind: ImageKind,
-    /// The SHA-256 of its sealed layer, in hexadecimal.
+    #[serde(default)]
+    pub os: GuestOs,
+    /// The SHA-256 of a sealed Linux layer, empty for macOS image directories.
     pub layer: String,
     /// `arm64` or `x86-64`.
     pub arch: String,
@@ -92,13 +94,13 @@ pub(crate) fn check_new_name(store: &Store, name: &str) -> Result<()> {
             ),
         )
     })?;
-    if images::find(name).is_ok() || name.starts_with(AUTOMATIC_PREFIX) {
+    if name == "macos" || images::find(name).is_ok() || name.starts_with(AUTOMATIC_PREFIX) {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             format!("\"{name}\" is the name of an image of the catalog, or kept for automatic ones."),
         ));
     }
-    if path(store, name).exists() {
+    if path(store, name).exists() || mac_storage::image_dir(store, name).exists() {
         return Err(Error::new(
             ErrorCode::AlreadyExists,
             format!("An image called \"{name}\" exists already."),
@@ -111,6 +113,24 @@ pub(crate) fn check_new_name(store: &Store, name: &str) -> Result<()> {
 pub(crate) fn find(store: &Store, name: &str) -> Result<Option<SavedImage>> {
     if check_name(name).is_err() {
         return Ok(None);
+    }
+    let bundle = mac_storage::image_dir(store, name);
+    if bundle.is_dir() {
+        let mut image = read(&bundle.join(mac_storage::MANIFEST))?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Image,
+                format!("The macOS image \"{name}\" has no manifest."),
+            )
+        })?;
+        if image.os != GuestOs::Macos {
+            return Err(Error::new(
+                ErrorCode::Image,
+                format!("The image \"{name}\" has the wrong operating system."),
+            ));
+        }
+        // The directory's name is authoritative, including after an atomic rename.
+        image.name = name.to_owned();
+        return Ok(Some(image));
     }
     read(&path(store, name))
 }
@@ -135,8 +155,11 @@ pub(crate) fn all(store: &Store) -> Vec<SavedImage> {
         .flatten()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
-        .filter_map(|path| read(&path).ok().flatten())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json" || extension == "macos")
+        })
+        .filter_map(|path| find(store, path.file_stem()?.to_str()?).ok().flatten())
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
@@ -171,6 +194,11 @@ pub(crate) fn remove(store: &Store, name: &str) -> Result<()> {
 
 /// Gives the image another name. Called with the store's lock held.
 pub(crate) fn rename(store: &Store, image: &SavedImage, name: &str) -> Result<()> {
+    if image.os == GuestOs::Macos {
+        let source = mac_storage::image_dir(store, &image.name);
+        std::fs::rename(&source, mac_storage::image_dir(store, name)).at("rename", &source)?;
+        return layers::sync_folder(&directory(store));
+    }
     let renamed = SavedImage {
         name: name.to_string(),
         ..image.clone()
@@ -220,6 +248,7 @@ mod tests {
         SavedImage {
             name: name.into(),
             kind: ImageKind::Saved,
+            os: GuestOs::Linux,
             layer: "00".repeat(32),
             arch: images::ARCH.into(),
             user: "username".into(),
@@ -235,6 +264,10 @@ mod tests {
     fn notes_are_written_found_renamed_and_removed() {
         let store = store("notes");
         assert_eq!(find(&store, "dev").unwrap(), None);
+        assert_eq!(
+            check_new_name(&store, "macos").unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
         write(&store, &image("dev")).unwrap();
         assert_eq!(find(&store, "dev").unwrap(), Some(image("dev")));
         assert_eq!(

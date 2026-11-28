@@ -18,7 +18,6 @@ pub fn now() -> u64 {
         .map_or(0, |since| since.as_nanos() as u64)
 }
 
-#[cfg(target_os = "linux")]
 pub fn set_clock(nanoseconds: u64) -> Result<(), Error> {
     let time = libc::timespec {
         tv_sec: (nanoseconds / 1_000_000_000) as _,
@@ -33,14 +32,6 @@ pub fn set_clock(nanoseconds: u64) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn set_clock(_nanoseconds: u64) -> Result<(), Error> {
-    Err(Error::new(
-        ErrorCode::Unsupported,
-        "The agent sets the clock in Linux only.",
-    ))
 }
 
 pub fn info() -> GuestInfo {
@@ -64,6 +55,7 @@ pub fn info() -> GuestInfo {
 }
 
 /// `PRETTY_NAME` of os-release.
+#[cfg(target_os = "linux")]
 fn system_name() -> Option<String> {
     let text = std::fs::read_to_string("/etc/os-release")
         .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
@@ -75,8 +67,28 @@ fn system_name() -> Option<String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn system_name() -> Option<String> {
+    let output = Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| format!("macOS {}", String::from_utf8_lossy(&output.stdout).trim()))
+}
+
+// launchd starts this service after installation of the guest account and tools. Headless
+// command execution works even when nobody is signed into the graphical desktop.
+#[cfg(target_os = "macos")]
+fn booted() -> bool {
+    true
+}
+
 /// Whether the system has finished starting: systemd has run everything it was to start, the
 /// first-start setup included. A system without systemd has nothing that says.
+#[cfg(target_os = "linux")]
 fn booted() -> bool {
     match Command::new("systemctl").arg("is-system-running").output() {
         Ok(output) => matches!(

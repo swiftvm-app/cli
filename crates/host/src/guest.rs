@@ -74,15 +74,19 @@ fn now() -> u64 {
 
 /// Replaces the agent with the one this program carries, and returns once the new one answers.
 fn update(directory: &Path, mut connection: Connection) -> Result<Connection> {
+    let program = match crate::Config::load(directory)?.os {
+        crate::store::GuestOs::Linux => AGENT,
+        crate::store::GuestOs::Macos => crate::mac_tools::program()?,
+    };
     ask(
         &mut connection.stream,
         &Job::Update {
-            size: AGENT.len() as u64,
+            size: program.len() as u64,
         },
     )?;
     let ended = run_job(
         &connection.stream,
-        Some(Box::new(AGENT)),
+        Some(Box::new(program)),
         &mut std::io::sink(),
         &mut std::io::sink(),
     )?;
@@ -115,6 +119,12 @@ pub(crate) fn start(directory: &Path, job: &Job) -> Result<(UnixStream, Option<G
     let answer = ask(&mut connection.stream, job)?;
     _ = connection.stream.set_read_timeout(None);
     Ok((connection.stream, answer))
+}
+
+/// Asks the Mac guest to shut down, skipping clock synchronization and agent replacement.
+pub(crate) fn shutdown(directory: &Path) -> Result<()> {
+    let mut connection = connect(directory)?;
+    ask(&mut connection.stream, &Job::Shutdown).map(drop)
 }
 
 /// Has the guest mount `mounts`, and no other shared folders. `false` when its agent doesn't

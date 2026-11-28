@@ -237,6 +237,7 @@ impl Meter {
             Progress::WritingDisk { fraction } => {
                 ("Preparing the image", format!("{:.0}%", fraction * 100.0))
             }
+            Progress::Installing { fraction } => ("Installing macOS", format!("{:.0}%", fraction * 100.0)),
             Progress::Compressing { fraction } => {
                 ("Compressing the disk", format!("{:.0}%", fraction * 100.0))
             }
@@ -357,11 +358,12 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             let arguments = Arguments::parse(
                 words,
                 &[
-                    "name", "cpus", "memory", "disk", "user", "password", "script", "share",
+                    "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw",
                 ],
                 &["nested"],
             )?;
             let options = CreateOptions {
+                ipsw: arguments.value("ipsw").map(Into::into),
                 image: arguments.subject("image")?.to_string(),
                 name: arguments.value("name"),
                 cpus: arguments.number("cpus")?,
@@ -373,12 +375,19 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 nested: arguments.flag("nested"),
                 shares: arguments.values("share").into_iter().map(Into::into).collect(),
             };
+            let manual_mac = options.image == "macos" && options.password.is_none();
             let host = Host::open()?;
             let mut meter = Meter::new(json);
             let created = host.create(options, &mut |progress| meter.show(progress));
             meter.finish();
             let machine = created?;
             say(format!("Created {}.", machine.name));
+            if manual_mac && machine.os == host::GuestOs::Macos && !json {
+                eprintln!(
+                    "Run {NAME} start {} --gui and create the account {} in Setup Assistant.",
+                    machine.name, machine.user
+                );
+            }
             Ok(json!({ "machine": machine }))
         }
         "list" | "ls" => {
@@ -409,11 +418,11 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             Ok(json!({ "machines": machines }))
         }
         "start" => {
-            let arguments = Arguments::parse(words, &[], &[])?;
+            let arguments = Arguments::parse(words, &[], &["gui"])?;
             let name = arguments.subject("machine")?;
             let host = Host::open()?;
             let was_running = host.machine(name)?.state == MachineState::Running;
-            let machine = host.start(name)?;
+            let machine = host.start_with_gui(name, arguments.flag("gui"))?;
             say(if was_running {
                 format!("{name} is running already.")
             } else {

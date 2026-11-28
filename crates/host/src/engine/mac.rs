@@ -1,7 +1,12 @@
 //! Machines on Apple's Virtualization framework.
 //!
 //! A machine lives on a dispatch queue of its own: the framework wants every call to it made
-//! there, and reports back there. Nothing needs the main thread or a run loop.
+//! there, and reports back there. A native guest window lives on the process main thread.
+
+#[cfg(target_arch = "aarch64")]
+pub(super) mod guest;
+#[cfg(target_arch = "aarch64")]
+mod window;
 
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::Path;
@@ -19,7 +24,7 @@ use objc2_foundation::{
 use objc2_virtualization::*;
 
 use super::{DiskAttachment, Engine, SHARES_TAG, Spec, Stopped};
-use crate::store::Share;
+use crate::store::{GuestOs, Share};
 use crate::{Context, Error, ErrorCode, Result};
 
 /// How long the framework gets to start a machine, or to cut its power.
@@ -33,6 +38,10 @@ const DISK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Machine(Arc<Inner>);
 
 struct Inner {
+    #[cfg(target_arch = "aarch64")]
+    gui: bool,
+    #[cfg(target_arch = "aarch64")]
+    provisioning: Option<(String, String)>,
     queue: DispatchRetained<DispatchQueue>,
     machine: Retained<VZVirtualMachine>,
     /// The machine only points to it, so it is kept here.
@@ -164,6 +173,114 @@ fn directory_share(shares: &[Share]) -> Retained<VZDirectoryShare> {
     }
 }
 
+fn block_device(attachment: &DiskAttachment) -> Result<Retained<VZStorageDeviceConfiguration>> {
+    // Safety: each attachment is initialized from a file or a validated NBD URL.
+    unsafe {
+        let disk: Retained<VZStorageDeviceAttachment> = match attachment {
+            DiskAttachment::File(path) => Retained::into_super(
+                VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
+                    VZDiskImageStorageDeviceAttachment::alloc(),
+                    &file_url(path),
+                    false,
+                    VZDiskImageCachingMode::Automatic,
+                    VZDiskImageSynchronizationMode::Full,
+                )
+                .map_err(said)?,
+            ),
+            DiskAttachment::Network(address) => {
+                let url = NSURL::URLWithString(&NSString::from_str(address))
+                    .ok_or_else(|| failed("The address of the machine's disk isn't a URL."))?;
+                Retained::into_super(
+                    VZNetworkBlockDeviceStorageDeviceAttachment::initWithURL_timeout_forcedReadOnly_synchronizationMode_error(
+                        VZNetworkBlockDeviceStorageDeviceAttachment::alloc(),
+                        &url,
+                        DISK_TIMEOUT.as_secs_f64(),
+                        false,
+                        VZDiskSynchronizationMode::Full,
+                    )
+                    .map_err(said)?,
+                )
+            }
+            DiskAttachment::VhostUser(_) => {
+                return Err(failed("The framework can't take a disk from a vhost-user device."));
+            }
+        };
+        Ok(Retained::into_super(
+            VZVirtioBlockDeviceConfiguration::initWithAttachment(
+                VZVirtioBlockDeviceConfiguration::alloc(),
+                &disk,
+            ),
+        ))
+    }
+}
+
+fn set_network(configuration: &VZVirtualMachineConfiguration, mac_address: &str) -> Result<()> {
+    // Safety: setters are called before the configuration is used by any virtual machine.
+    unsafe {
+        let address = VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(mac_address))
+            .ok_or_else(|| {
+            failed(format_args!(
+                "\"{}\" isn't the address of a network card.",
+                mac_address
+            ))
+        })?;
+        let network = VZVirtioNetworkDeviceConfiguration::new();
+        network.setMACAddress(&address);
+        network.setAttachment(Some(&VZNATNetworkDeviceAttachment::new()));
+        configuration.setNetworkDevices(&NSArray::from_retained_slice(&[Retained::into_super(network)]));
+
+        Ok(())
+    }
+}
+
+fn set_disks(
+    configuration: &VZVirtualMachineConfiguration,
+    disk: &DiskAttachment,
+    seed: Option<&Path>,
+) -> Result<()> {
+    // Safety: storage devices are configured before boot, and retain their attachments.
+    unsafe {
+        let mut disks = vec![block_device(disk)?];
+        if let Some(seed) = seed {
+            let seed = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
+                VZDiskImageStorageDeviceAttachment::alloc(),
+                &file_url(seed),
+                true,
+            )
+            .map_err(said)?;
+            disks.push(Retained::into_super(
+                VZVirtioBlockDeviceConfiguration::initWithAttachment(
+                    VZVirtioBlockDeviceConfiguration::alloc(),
+                    &seed,
+                ),
+            ));
+        }
+        configuration.setStorageDevices(&NSArray::from_retained_slice(&disks));
+
+        Ok(())
+    }
+}
+
+fn set_guest_devices(configuration: &VZVirtualMachineConfiguration, shares: &[Share]) {
+    // Safety: configuration and shares are valid throughout these calls.
+    unsafe {
+        // What the host reaches programs in the guest through, with no network between them.
+        configuration.setSocketDevices(&NSArray::from_retained_slice(&[Retained::into_super(
+            VZVirtioSocketDeviceConfiguration::new(),
+        )]));
+
+        // Always there, also without shares, so that folders can be shared while the machine
+        // runs: devices can't be added then.
+        let sharing = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+            VZVirtioFileSystemDeviceConfiguration::alloc(),
+            &NSString::from_str(SHARES_TAG),
+        );
+        sharing.setShare(Some(&directory_share(shares)));
+        configuration
+            .setDirectorySharingDevices(&NSArray::from_retained_slice(&[Retained::into_super(sharing)]));
+    }
+}
+
 fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> {
     // Safety: setters on objects that nothing else holds yet, with arguments that live through
     // the calls.
@@ -195,56 +312,7 @@ fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> 
         loader.setVariableStore(Some(&variables));
         configuration.setBootLoader(Some(&loader));
 
-        let disk: Retained<VZStorageDeviceAttachment> = match &spec.disk {
-            DiskAttachment::File(path) => Retained::into_super(
-                VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
-                    VZDiskImageStorageDeviceAttachment::alloc(),
-                    &file_url(path),
-                    false,
-                    VZDiskImageCachingMode::Automatic,
-                    VZDiskImageSynchronizationMode::Full,
-                )
-                .map_err(said)?,
-            ),
-            DiskAttachment::Network(address) => {
-                let url = NSURL::URLWithString(&NSString::from_str(address))
-                    .ok_or_else(|| failed("The address of the machine's disk isn't a URL."))?;
-                Retained::into_super(
-                    VZNetworkBlockDeviceStorageDeviceAttachment::initWithURL_timeout_forcedReadOnly_synchronizationMode_error(
-                        VZNetworkBlockDeviceStorageDeviceAttachment::alloc(),
-                        &url,
-                        DISK_TIMEOUT.as_secs_f64(),
-                        false,
-                        VZDiskSynchronizationMode::Full,
-                    )
-                    .map_err(said)?,
-                )
-            }
-            DiskAttachment::VhostUser(_) => {
-                return Err(failed("The framework can't take a disk from a vhost-user device."));
-            }
-        };
-        let mut disks = vec![Retained::into_super(
-            VZVirtioBlockDeviceConfiguration::initWithAttachment(
-                VZVirtioBlockDeviceConfiguration::alloc(),
-                &disk,
-            ),
-        )];
-        if let Some(seed) = &spec.seed {
-            let seed = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
-                VZDiskImageStorageDeviceAttachment::alloc(),
-                &file_url(seed),
-                true,
-            )
-            .map_err(said)?;
-            disks.push(Retained::into_super(
-                VZVirtioBlockDeviceConfiguration::initWithAttachment(
-                    VZVirtioBlockDeviceConfiguration::alloc(),
-                    &seed,
-                ),
-            ));
-        }
-        configuration.setStorageDevices(&NSArray::from_retained_slice(&disks));
+        set_disks(&configuration, &spec.disk, spec.seed.as_deref())?;
 
         // The guest's serial port, `hvc0` in Linux. The handles close their descriptors when the
         // machine lets go of them.
@@ -265,36 +333,12 @@ fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> 
         ));
         configuration.setSerialPorts(&NSArray::from_retained_slice(&[Retained::into_super(console)]));
 
-        let address =
-            VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(&spec.mac_address))
-                .ok_or_else(|| {
-                    failed(format_args!(
-                        "\"{}\" isn't the address of a network card.",
-                        spec.mac_address
-                    ))
-                })?;
-        let network = VZVirtioNetworkDeviceConfiguration::new();
-        network.setMACAddress(&address);
-        network.setAttachment(Some(&VZNATNetworkDeviceAttachment::new()));
-        configuration.setNetworkDevices(&NSArray::from_retained_slice(&[Retained::into_super(network)]));
+        set_network(&configuration, &spec.mac_address)?;
 
         configuration.setEntropyDevices(&NSArray::from_retained_slice(&[Retained::into_super(
             VZVirtioEntropyDeviceConfiguration::new(),
         )]));
-        // What the host reaches programs in the guest through, with no network between them.
-        configuration.setSocketDevices(&NSArray::from_retained_slice(&[Retained::into_super(
-            VZVirtioSocketDeviceConfiguration::new(),
-        )]));
-
-        // Always there, also without shares, so that folders can be shared while the machine
-        // runs: devices can't be added then.
-        let sharing = VZVirtioFileSystemDeviceConfiguration::initWithTag(
-            VZVirtioFileSystemDeviceConfiguration::alloc(),
-            &NSString::from_str(SHARES_TAG),
-        );
-        sharing.setShare(Some(&directory_share(&spec.shares)));
-        configuration
-            .setDirectorySharingDevices(&NSArray::from_retained_slice(&[Retained::into_super(sharing)]));
+        set_guest_devices(&configuration, &spec.shares);
 
         configuration.validateWithError().map_err(said)?;
         Ok(configuration)
@@ -303,7 +347,23 @@ fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> 
 
 impl Machine {
     pub fn new(spec: Spec, stopped: Stopped) -> Result<Self> {
-        let configuration = configuration(spec)?;
+        #[cfg(target_arch = "aarch64")]
+        let (gui, provisioning) = (spec.gui, spec.provisioning.clone());
+        let configuration = match spec.os {
+            GuestOs::Linux => configuration(spec)?,
+            #[cfg(target_arch = "aarch64")]
+            GuestOs::Macos => {
+                let configuration =
+                    guest::configuration(&spec.directory, spec.cpus, spec.memory, &spec.mac_address)?;
+                set_disks(&configuration, &spec.disk, spec.seed.as_deref())?;
+                set_guest_devices(&configuration, &spec.shares);
+                // Safety: the assembled configuration has not been used to create a machine yet.
+                unsafe { configuration.validateWithError() }.map_err(said)?;
+                configuration
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            GuestOs::Macos => return Err(super::unsupported_mac()),
+        };
         let queue = DispatchQueue::new("machine", DispatchQueueAttr::SERIAL);
         let delegate: Retained<Delegate> = {
             let delegate = Delegate::alloc().set_ivars(stopped);
@@ -315,6 +375,10 @@ impl Machine {
             VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &configuration, &queue)
         };
         let inner = Arc::new(Inner {
+            #[cfg(target_arch = "aarch64")]
+            gui,
+            #[cfg(target_arch = "aarch64")]
+            provisioning,
             queue,
             machine,
             _delegate: delegate,
@@ -347,8 +411,32 @@ impl Machine {
 }
 
 impl Engine for Machine {
+    #[cfg(target_arch = "aarch64")]
+    fn open_window(&self, title: &str) -> Result<Option<Box<dyn super::Window>>> {
+        if self.0.gui {
+            return Ok(Some(Box::new(window::Display::open(&self.0.machine, title)?)));
+        }
+        Ok(None)
+    }
+
     fn start(&self) -> Result<()> {
-        self.ask(LIMIT, |machine, done| {
+        #[cfg(target_arch = "aarch64")]
+        let provisioning = self.0.provisioning.clone();
+        self.ask(LIMIT, move |machine, done| {
+            #[cfg(target_arch = "aarch64")]
+            if let Some((user, password)) = provisioning {
+                match guest::start_options(&user, &password) {
+                    Ok(options) => {
+                        let handler = RcBlock::new(move |error: *mut NSError| _ = done.send(outcome(error)));
+                        // Safety: validated start options, on the machine's queue.
+                        unsafe { machine.startWithOptions_completionHandler(&options, &handler) };
+                    }
+                    Err(error) => {
+                        _ = done.send(Err(error));
+                    }
+                }
+                return;
+            }
             let handler = RcBlock::new(move |error: *mut NSError| _ = done.send(outcome(error)));
             // Safety: on the machine's queue.
             unsafe { machine.startWithCompletionHandler(&handler) };

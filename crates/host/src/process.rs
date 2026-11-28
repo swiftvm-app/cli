@@ -26,7 +26,7 @@ use crate::lock::Lock;
 use crate::paths::socket_path;
 use crate::saved::{self, ImageKind, SavedImage};
 use crate::screen::{self, Screen};
-use crate::store::{Automatic, Config, DiskFormat, LOCK, Share, Store};
+use crate::store::{Automatic, Config, DiskFormat, GuestOs, LOCK, Share, Store};
 use crate::{Context, Error, ErrorCode, Result, guest, layers, now, shares};
 
 /// The first argument that makes the program a machine's process. The second is the machine's
@@ -39,11 +39,14 @@ pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const TERMINATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const PROCESS_FILE: &str = "process.json";
+pub(crate) const PENDING_ACCOUNT: &str = "pending-account.json";
 pub(crate) const SEED_FILE: &str = "seed.iso";
 
 /// What a machine's process writes down about itself: `process.json`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProcessFile {
+    #[serde(default)]
+    pub gui: bool,
     pub pid: u32,
     /// Where it listens.
     pub socket: PathBuf,
@@ -71,6 +74,7 @@ struct Phase {
 }
 
 struct Service {
+    os: GuestOs,
     engine: Box<dyn Engine>,
     /// The machine's folder.
     directory: PathBuf,
@@ -137,8 +141,11 @@ impl Service {
     /// Turns the machine off: asks the guest to shut down, and cuts the power if it hasn't after
     /// `timeout`, or at once with `force`.
     fn stop(&self, force: bool, timeout: Duration) -> Result<()> {
+        // The agent connection goes through our control socket, which accepts connections
+        // while Running. macOS can show a confirmation in response to a virtual power button.
+        let shutdown = !force && self.os == GuestOs::Macos && guest::shutdown(&self.directory).is_ok();
         self.shared.set(State::Stopping);
-        let asked = !force && self.engine.request_stop().is_ok();
+        let asked = shutdown || !force && self.engine.request_stop().is_ok();
         if asked && self.shared.wait_until_stopped(timeout) || self.shared.state() == State::Stopped {
             return Ok(());
         }
@@ -239,6 +246,11 @@ impl Service {
                         Ok(()) => Response::done(Some(self.status())),
                         Err(error) => Response::failed(error),
                     }
+                }
+                Request::Console | Request::Screenshot | Request::Input { .. }
+                    if self.os == GuestOs::Macos =>
+                {
+                    Response::failed(crate::desktop::native_display())
                 }
                 Request::Console if self.shared.state() == State::Stopped => stopped(),
                 Request::Connect { .. } | Request::Screenshot | Request::Input { .. } | Request::Shares
@@ -500,6 +512,7 @@ fn make_automatic(directory: &Path, served: &ServedDisk, automatic: &Automatic) 
                 &served.store,
                 &SavedImage {
                     name: name.clone(),
+                    os: GuestOs::Linux,
                     kind: ImageKind::Automatic,
                     layer: disk::layer::to_hex(&hash),
                     arch: config.arch.clone(),
@@ -542,8 +555,10 @@ fn tell(response: &Response) {
 /// Runs the machine in `directory` until it stops. Whoever started this process reads from its
 /// standard output one line: a [`Response`] that says whether the machine has started.
 pub fn run(directory: &Path) -> ExitCode {
+    // Embedders already forward the internal command to this entry point.
+    let gui = std::env::args_os().nth(3).is_some_and(|arg| arg == "--gui");
     let mut told = false;
-    match serve(directory, &mut told) {
+    match serve(directory, gui, &mut told) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log(&error.to_string());
@@ -555,7 +570,7 @@ pub fn run(directory: &Path) -> ExitCode {
     }
 }
 
-fn serve(directory: &Path, told: &mut bool) -> Result<()> {
+fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
     let lock = directory.join(LOCK);
     // Someone who only looks whether the machine is running may hold the lock for a moment.
     let Some(_running) = Lock::take_within(&lock, Duration::from_secs(2)).at("lock", &lock)? else {
@@ -565,6 +580,20 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
     let process_file = directory.join(PROCESS_FILE);
     _ = std::fs::remove_file(&process_file);
     let config = Config::load(directory)?;
+    let password =
+        if config.os == GuestOs::Macos {
+            crate::mac_storage::recover(directory)?;
+            let path = directory.join(PENDING_ACCOUNT);
+            match std::fs::read(&path) {
+                Ok(data) => Some(serde_json::from_slice::<String>(&data).map_err(|_| {
+                    Error::new(ErrorCode::Io, "The pending macOS account file is unreadable.")
+                })?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).at("read", &path),
+            }
+        } else {
+            None
+        };
     let shared = Arc::new(Shared {
         phase: Mutex::new(Phase {
             state: State::Starting,
@@ -592,6 +621,9 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
     // A folder that isn't there is left out, and shared once it is and the shares change.
     let folders = shares::available(&config.shares);
     let spec = Spec {
+        os: config.os,
+        gui,
+        provisioning: password.as_ref().map(|p| (config.user.clone(), p.clone())),
         id: config.id.clone(),
         nested: config.nested,
         shares: folders.clone(),
@@ -608,6 +640,7 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
         Box::new(move |failure| shared.stopped(failure))
     })?;
 
+    let window = engine.open_window(&config.name)?;
     let socket = socket_path(directory, &config.id, "control")?;
     let vnc = socket_path(directory, &config.id, "vnc")?;
     let forget = || {
@@ -622,11 +655,15 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).at("protect", path)?;
         Ok::<_, Error>(listener)
     };
-    let listeners = listen(&socket).and_then(|listener| Ok((listener, listen(&vnc)?)));
+    let listeners = listen(&socket).and_then(|listener| {
+        let viewers = (config.os == GuestOs::Linux).then(|| listen(&vnc)).transpose()?;
+        Ok((listener, viewers))
+    });
     let about = ProcessFile {
+        gui,
         pid: std::process::id(),
         socket: socket.clone(),
-        vnc: Some(vnc.clone()),
+        vnc: (config.os == GuestOs::Linux).then(|| vnc.clone()),
         started: now(),
     };
     let written = listeners.and_then(|listeners| {
@@ -648,6 +685,7 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
     }
     shared.set(State::Running);
     let service = Arc::new(Service {
+        os: config.os,
         shares: Mutex::new(folders),
         directory: directory.to_owned(),
         engine,
@@ -676,14 +714,19 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
         });
     }
 
-    {
+    if let Some(viewers) = viewers {
         let directory = directory.to_owned();
         std::thread::spawn(move || screen::serve_viewers(directory, viewers));
     }
 
-    {
+    if config.os == GuestOs::Linux {
         let service = service.clone();
         std::thread::spawn(move || service.keep_mounted());
+    } else if let Some(password) = password {
+        let service = service.clone();
+        let user = config.user.clone();
+        let address = config.mac_address.clone();
+        std::thread::spawn(move || install_mac_tools(&service, &user, &password, &address));
     }
 
     // Waits for the setup to finish, and is left to itself: it finds the machine stopped and the
@@ -707,7 +750,11 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
         )
     };
     let mut ending = false;
-    while !service.shared.wait_until_stopped(Duration::from_millis(250)) {
+    let interval = Duration::from_millis(if window.is_some() { 16 } else { 250 });
+    while !service.shared.wait_until_stopped(interval) {
+        if let Some(window) = &window {
+            window.pump();
+        }
         if TERMINATED.load(Ordering::SeqCst) && !ending {
             ending = true;
             let service = service.clone();
@@ -734,5 +781,39 @@ fn serve(directory: &Path, told: &mut bool) -> Result<()> {
             format!("The machine stopped: {failure}"),
         )),
         None => Ok(()),
+    }
+}
+
+/// A first boot may spend several minutes in Setup Assistant before SSH accepts connections.
+/// Keep the credentials for retry on the next start if setup is interrupted.
+fn install_mac_tools(service: &Service, user: &str, password: &str, address: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let mut retry_ssh = true;
+    loop {
+        if service.shared.state() != State::Running {
+            return;
+        }
+        if guest::info(&service.directory).is_ok() {
+            let path = service.directory.join(PENDING_ACCOUNT);
+            if let Err(error) = std::fs::remove_file(&path) {
+                log(&format!("Couldn't remove {}: {error}", path.display()));
+            }
+            return;
+        }
+        if retry_ssh {
+            let attempt = crate::mac_tools::bootstrap(&service.directory, user, password, address);
+            if Instant::now() >= deadline {
+                let why = attempt
+                    .err()
+                    .map_or_else(|| "The guest agent did not start.".into(), |e| e.message);
+                log(&format!(
+                    "macOS tools setup timed out. {why} Use start --gui and run sudo sh /Volumes/SVMTOOLS/install.sh in the guest."
+                ));
+                retry_ssh = false;
+            }
+        }
+        if service.shared.wait_until_stopped(Duration::from_secs(5)) {
+            return;
+        }
     }
 }

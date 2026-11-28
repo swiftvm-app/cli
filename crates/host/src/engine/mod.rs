@@ -14,11 +14,18 @@ use std::path::{Path, PathBuf};
 
 use proto::agent::{Mount, SHARED};
 
-use crate::store::Share;
+use crate::store::{GuestOs, Share};
 use crate::{Error, ErrorCode, Result};
 
 /// What a machine is made of, for an engine to run.
 pub(crate) struct Spec {
+    pub os: GuestOs,
+    /// Open a native display in the machine process.
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    pub gui: bool,
+    /// Initial account credentials for Apple's first-boot provisioning.
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+    pub provisioning: Option<(String, String)>,
     /// The machine's, which names the sockets that don't fit in its folder.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub id: String,
@@ -64,6 +71,11 @@ pub(crate) type Stopped = Box<dyn Fn(Option<String>) + Send + Sync>;
 
 /// A machine that an engine has put together.
 pub(crate) trait Engine: Send + Sync {
+    /// Called on the process main thread before boot.
+    fn open_window(&self, _title: &str) -> Result<Option<Box<dyn Window>>> {
+        Ok(None)
+    }
+
     fn start(&self) -> Result<()>;
 
     /// Asks the guest to shut down, as pressing a computer's power button does. Returns once it
@@ -80,6 +92,64 @@ pub(crate) trait Engine: Send + Sync {
     /// [`mounts`] says.
     fn share(&self, shares: &[Share]) -> Result<()>;
 }
+
+/// A native guest display, serviced by the process main thread.
+pub(crate) trait Window {
+    fn pump(&self);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use mac::guest::{
+    mac_image_version, mac_install, mac_latest, mac_new_identifier, mac_provisioning, mac_supported,
+    mac_validate_account, mac_validate_resources,
+};
+
+pub(crate) fn unsupported_mac() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "macOS guests require an Apple silicon Mac with virtualization support.",
+    )
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod unsupported {
+    use super::*;
+    pub(crate) fn mac_supported() -> bool {
+        false
+    }
+    pub(crate) fn mac_validate_resources(_: u32, _: u64) -> Result<()> {
+        Err(unsupported_mac())
+    }
+    pub(crate) fn mac_provisioning() -> bool {
+        false
+    }
+    pub(crate) fn mac_validate_account(_: &str, _: &str) -> Result<()> {
+        Err(unsupported_mac())
+    }
+    pub(crate) fn mac_latest() -> Result<String> {
+        Err(unsupported_mac())
+    }
+    pub(crate) fn mac_image_version(_: &Path) -> Result<u32> {
+        Err(unsupported_mac())
+    }
+    pub(crate) fn mac_new_identifier(_: &Path) -> Result<()> {
+        Err(unsupported_mac())
+    }
+    pub(crate) fn mac_install(
+        _: &Path,
+        _: u64,
+        _: &Path,
+        _: u32,
+        _: u64,
+        _: &str,
+        _: &mut dyn FnMut(f64),
+    ) -> Result<()> {
+        Err(unsupported_mac())
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) use unsupported::*;
 
 /// The tag of the device that holds all of a machine's shares, each a folder in it, on a Mac.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -123,6 +193,9 @@ pub(crate) fn new(spec: Spec, stopped: Stopped) -> Result<Box<dyn Engine>> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new(spec: Spec, stopped: Stopped) -> Result<Box<dyn Engine>> {
+    if spec.os == GuestOs::Macos {
+        return Err(unsupported_mac());
+    }
     Ok(Box::new(linux::Machine::new(spec, stopped)?))
 }
 

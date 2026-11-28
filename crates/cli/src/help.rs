@@ -29,7 +29,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             ),
             (
                 "start",
-                "<machine>",
+                "<machine> [--gui]",
                 "Start the machine and return once it begins to boot.",
             ),
             (
@@ -228,7 +228,7 @@ fn actions(command: &str) -> &'static [Entry] {
             (
                 "save",
                 "<machine> <name> [--delete]",
-                "Save a machine as an image. Each new machine gets its own hostname, machine ID and SSH keys. A running source machine shuts down and restarts unless deleted.",
+                "Save a machine as an image. New Linux machines receive a fresh hostname, machine ID and SSH keys. A new Mac receives a fresh machine identifier. A running source machine shuts down and restarts unless deleted.",
             ),
             (
                 "delete",
@@ -259,17 +259,27 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
     match topic {
         "images" => &[("--all", "Include automatic images created by setup scripts.")],
         "create" => &[
+            (
+                "--ipsw <file>",
+                "Install macOS from a local Apple restore image. The default downloads a compatible image from Apple.",
+            ),
             ("--name <name>", "Machine name. Defaults to the image name."),
             (
                 "--cpus <count>",
                 "Virtual CPUs. Defaults to 4 or the host's available count, whichever is smaller.",
             ),
-            ("--memory <size>", "Guest memory, such as 4G or 512M. Default 4G."),
-            ("--disk <size>", "Virtual disk capacity. Default 32G."),
+            (
+                "--memory <size>",
+                "Guest memory, such as 4G or 512M. Defaults to 4G for Linux and 8G for macOS.",
+            ),
+            (
+                "--disk <size>",
+                "Virtual disk capacity. Defaults to 32G for Linux and 64G for macOS.",
+            ),
             ("--user <name>", "Guest account. Defaults to your host username."),
             (
                 "--password <password>",
-                "Set the guest account's password. Password sign-in is disabled by default.",
+                "Set the guest account password. For a fresh Mac, enables unattended setup on macOS 27 or later. Omit it to use Setup Assistant.",
             ),
             (
                 "--script <script>",
@@ -284,6 +294,7 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
                 "Enable nested virtualization on Macs with M3 or later and macOS 15 or later.",
             ),
         ],
+        "start" => &[("--gui", "Open the native display of a macOS guest on this Mac.")],
         "stop" => &[
             (
                 "--timeout <seconds>",

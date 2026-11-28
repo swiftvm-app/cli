@@ -164,7 +164,22 @@ until [ "$(xclip -selection clipboard -o 2> /dev/null)" = "$(cat "$text")" ]; do
 done
 "#;
 
+pub(crate) fn native_display() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "Use start --gui to interact with the macOS desktop.",
+    )
+}
+
 impl Host {
+    fn linux_desktop(&self, name: &str) -> Result<PathBuf> {
+        let directory = self.store().find(name)?;
+        if crate::Config::load(&directory)?.os == crate::GuestOs::Macos {
+            return Err(native_display());
+        }
+        Ok(directory)
+    }
+
     /// A picture of the guest's screen as it is now.
     pub fn screenshot(&self, name: &str) -> Result<Picture> {
         let (shot, png) = client::screenshot(&self.store().find(name)?)?;
@@ -288,7 +303,7 @@ impl Host {
     /// socket, to which a viewer or an app connects as to any VNC server. There is no password:
     /// only this user can open it. Connections share the screen.
     pub fn vnc_socket(&self, name: &str) -> Result<PathBuf> {
-        client::vnc_socket(&self.store().find(name)?)
+        client::vnc_socket(&self.linux_desktop(name)?)
     }
 
     /// Runs a shell script in the account's desktop session, and returns what it printed.
@@ -299,6 +314,7 @@ impl Host {
         arguments: &[&str],
         input: Option<String>,
     ) -> Result<String> {
+        self.linux_desktop(name)?;
         let mut words = vec![
             "sh".to_string(),
             "-c".into(),

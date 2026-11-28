@@ -4,7 +4,7 @@
 //! an [`AgentHello`]. The host then sends a [`Job`] as one line, and the agent answers with an
 //! [`Answer`]. After a yes, what follows depends on the job:
 //!
-//! - [`Job::Info`], [`Job::SetClock`] and [`Job::Mount`]: nothing. The answer is all.
+//! - [`Job::Info`], [`Job::SetClock`] [`Job::Mount`] and [`Job::Shutdown`]: nothing. The answer is all.
 //! - [`Job::Freeze`]: nothing, until the host hangs up.
 //! - [`Job::Exec`], [`Job::CopyIn`], [`Job::CopyOut`] and [`Job::Update`]: frames both ways,
 //!   up to the agent's [`Kind::End`]. The host calls a job off by hanging up.
@@ -45,6 +45,8 @@ pub struct AgentHello {
 pub enum Job {
     /// What the guest is and how it is doing: [`Answer::info`].
     Info,
+    /// Requests an orderly shutdown without a confirmation dialog in a Mac guest.
+    Shutdown,
     /// Sets the guest's clock to this time, in nanoseconds since 1970.
     SetClock {
         nanoseconds: u64,
