@@ -261,7 +261,7 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
         "create" => &[
             (
                 "--ipsw <file>",
-                "Install macOS from a local Apple restore image. The default downloads a compatible image from Apple.",
+                "Install macOS from a local restore image, or supply the original IPSW for an older saved Mac. Fresh installations default to a compatible download from Apple.",
             ),
             ("--name <name>", "Machine name. Defaults to the image name."),
             (

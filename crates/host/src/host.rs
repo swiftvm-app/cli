@@ -446,7 +446,7 @@ impl Host {
                 created: None,
             })
             .collect();
-        if engine::mac_supported() && saved::find(&self.store, "macos").ok().flatten().is_none() {
+        if engine::mac_supported() && matches!(saved::find(&self.store, "macos"), Ok(None)) {
             found.push(ImageSummary {
                 id: "macos".into(),
                 name: "macOS".into(),
@@ -1237,6 +1237,7 @@ impl Host {
             name: image.to_string(),
             kind: ImageKind::Saved,
             os: held.config.os,
+            mac_requirements: None,
             layer: String::new(),
             arch: held.config.arch.clone(),
             user: held.config.user.clone(),
@@ -1250,6 +1251,14 @@ impl Host {
             if note.os == GuestOs::Macos {
                 let _changing = self.store.lock()?;
                 saved::check_new_name(&self.store, image)?;
+                // An older machine installed directly from an IPSW had its allocation checked
+                // by Apple's installer. An older copy may never have been validated.
+                note.mac_requirements = mac_storage::MacRequirements::read(&held.directory)?.or_else(|| {
+                    (held.config.image == "macos").then_some(mac_storage::MacRequirements {
+                        cpus: held.config.cpus,
+                        memory: held.config.memory,
+                    })
+                });
                 return mac_storage::save_image(&self.store, &held.directory, &note);
             }
             let partial = layers::flatten(&self.store, &held.top, SAVE_LEVEL, &mut |fraction| {
@@ -1956,6 +1965,78 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn mac_image_copies_preserve_and_enforce_the_restore_requirements() {
+        if !engine::mac_supported() {
+            return;
+        }
+        let host = host("mac-image-requirements");
+        let source = host.store.directory("m");
+        Config::update(&source, |config| {
+            config.version = store::MAC_CONFIG_VERSION;
+            config.os = GuestOs::Macos;
+            config.disk = DiskConfig {
+                file: mac_storage::DISK.into(),
+                format: DiskFormat::Raw,
+                size: 512,
+            };
+            Ok(())
+        })
+        .unwrap();
+        for (file, data) in [
+            (mac_storage::DISK, vec![0; 512]),
+            (mac_storage::AUX, vec![1]),
+            (mac_storage::MODEL, vec![2]),
+        ] {
+            std::fs::write(source.join(file), data).unwrap();
+        }
+        let required = mac_storage::MacRequirements {
+            cpus: 2,
+            memory: (4 << 30) + (1 << 20),
+        };
+        required.write(&source).unwrap();
+        host.save_image("m", "original", false, &mut |_| {}).unwrap();
+        let create = |image: &str, name: &str, cpus, memory| {
+            host.create(
+                CreateOptions {
+                    image: image.into(),
+                    name: Some(name.into()),
+                    cpus: Some(cpus),
+                    memory: Some(memory),
+                    ..CreateOptions::default()
+                },
+                &mut |_| {},
+            )
+        };
+        for (cpus, memory) in [(1, required.memory), (2, required.memory - (1 << 20))] {
+            assert_eq!(
+                create("original", "small", cpus, memory).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert!(!host.store.directory("small").exists());
+        }
+        create("original", "copy", required.cpus, required.memory).unwrap();
+        host.save_image("copy", "second", false, &mut |_| {}).unwrap();
+        assert_eq!(host.own_image("second").unwrap().mac_requirements, Some(required));
+        assert_eq!(
+            create("second", "small", 2, 4 << 30).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        let legacy = SavedImage {
+            mac_requirements: None,
+            name: "legacy".into(),
+            ..host.own_image("original").unwrap()
+        };
+        mac_storage::save_image(&host.store, &source, &legacy).unwrap();
+        let error = create("legacy", "old-copy", 2, 4 << 30).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Image);
+        assert!(error.message.contains("--ipsw"));
+        assert!(!host.store.directory("old-copy").exists());
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
     fn mac_snapshots_restore_the_disk_and_its_firmware_without_changing_identity() {
         let host = host("mac-snapshots");
         let directory = host.store.directory("m");
@@ -1963,6 +2044,8 @@ mod tests {
             config.version = store::MAC_CONFIG_VERSION;
             config.os = GuestOs::Macos;
             config.image = "macos".into();
+            config.cpus = 4;
+            config.memory = 8 << 30;
             config.disk.format = DiskFormat::Raw;
             config.disk.file = "disk.raw".into();
             config.disk.size = 3;
@@ -2003,6 +2086,13 @@ mod tests {
         assert_eq!(
             host.save_image("m", "my-mac", false, &mut |_| {}).unwrap().os,
             GuestOs::Macos
+        );
+        assert_eq!(
+            host.own_image("my-mac").unwrap().mac_requirements,
+            Some(mac_storage::MacRequirements {
+                cpus: 4,
+                memory: 8 << 30
+            })
         );
         assert_eq!(
             host.export_image("my-mac", &directory.join("copy.tar"))

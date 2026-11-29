@@ -33,9 +33,9 @@ impl Host {
         if options.nested || !options.scripts.is_empty() || !options.shares.is_empty() {
             return Err(invalid("--nested, --script and --share require a Linux guest."));
         }
-        if saved.is_some() && (options.ipsw.is_some() || options.password.is_some()) {
+        if saved.is_some() && options.password.is_some() {
             return Err(invalid(
-                "A saved Mac already has a system and account. Use --ipsw and --password with a fresh installation.",
+                "A saved Mac keeps its account. Use --password with a fresh installation.",
             ));
         }
         let user = match (saved, &options.user) {
@@ -47,10 +47,44 @@ impl Host {
             (None, None) => seed::user_from(&std::env::var("USER").unwrap_or_default()),
         };
         seed::check_user(&user)?;
+        let mut recovered_model = None;
+        let saved_requirements = match saved {
+            None => None,
+            Some(image) => Some(match (image.mac_requirements, options.ipsw.as_deref()) {
+                (Some(requirements), None) => requirements,
+                (Some(_), Some(_)) => {
+                    return Err(invalid(
+                        "This saved Mac already records its hardware requirements. Omit --ipsw.",
+                    ));
+                }
+                (None, Some(ipsw)) => {
+                    let path = ipsw.canonicalize().at("open", ipsw)?;
+                    let (requirements, model) = engine::mac_restore_configuration(&path)?;
+                    recovered_model = Some(model);
+                    requirements
+                }
+                (None, None) => {
+                    return Err(Error::new(
+                        ErrorCode::Image,
+                        format!(
+                            "The saved Mac \"{}\" predates recorded hardware requirements. Add --ipsw with the original restore image, or save its original installation again.",
+                            image.name
+                        ),
+                    ));
+                }
+            }),
+        };
         let cpus = options.cpus.unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, |n| DEFAULT_CPUS.min(n.get() as u32))
+            std::thread::available_parallelism()
+                .map_or(1, |n| DEFAULT_CPUS.min(n.get() as u32))
+                .max(saved_requirements.map_or(1, |r| r.cpus))
         });
-        let memory = options.memory.unwrap_or(DEFAULT_MAC_MEMORY);
+        let memory = options
+            .memory
+            .unwrap_or(DEFAULT_MAC_MEMORY.max(saved_requirements.map_or(0, |r| r.memory)));
+        if let Some(requirements) = saved_requirements {
+            requirements.check(cpus, memory)?;
+        }
         let disk_size = options
             .disk
             .unwrap_or_else(|| saved.map_or(DEFAULT_MAC_DISK, |image| image.disk_size));
@@ -76,8 +110,15 @@ impl Host {
         let mut staged = self.store.stage()?;
         let directory = &staged.directory;
         let address = mac_address()?;
-        if let Some(image) = saved {
-            mac_storage::create_from_image(&self.store, image, directory, disk_size)?;
+        let requirements = if let (Some(image), Some(requirements)) = (saved, saved_requirements) {
+            mac_storage::create_from_image(
+                &self.store,
+                image,
+                directory,
+                disk_size,
+                recovered_model.as_deref(),
+            )?;
+            requirements
         } else {
             let (ipsw, version) = match options.ipsw {
                 Some(path) => {
@@ -95,7 +136,7 @@ impl Host {
                     "This restore image needs interactive setup. Omit --password and use start --gui.",
                 ));
             }
-            engine::mac_install(
+            let requirements = engine::mac_install(
                 directory,
                 disk_size,
                 &ipsw,
@@ -109,7 +150,9 @@ impl Host {
             if let Some(password) = &options.password {
                 write_password(directory, password)?;
             }
-        }
+            requirements
+        };
+        requirements.write(directory)?;
         mac_tools::write(directory, &user)?;
         let config = Config {
             version: MAC_CONFIG_VERSION,

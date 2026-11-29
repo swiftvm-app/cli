@@ -355,6 +355,35 @@ impl Machine {
             GuestOs::Macos => {
                 let configuration =
                     guest::configuration(&spec.directory, spec.cpus, spec.memory, &spec.mac_address)?;
+                if let Some(wire) = spec.bootstrap_network {
+                    // Safety: this connected datagram socket's only peer belongs to the runner.
+                    // The attachment retains the handle for the lifetime of the private NIC.
+                    unsafe {
+                        let handle = NSFileHandle::initWithFileDescriptor_closeOnDealloc(
+                            NSFileHandle::alloc(),
+                            wire.into_raw_fd(),
+                            true,
+                        );
+                        let attachment = VZFileHandleNetworkDeviceAttachment::initWithFileHandle(
+                            VZFileHandleNetworkDeviceAttachment::alloc(),
+                            &handle,
+                        );
+                        let nic = VZVirtioNetworkDeviceConfiguration::new();
+                        // Stable across interrupted first boots. Each VM has its own private wire.
+                        let address = if spec.mac_address == "02:00:00:00:00:02" {
+                            "02:00:00:00:00:03"
+                        } else {
+                            "02:00:00:00:00:02"
+                        };
+                        let mac =
+                            VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(address))
+                                .expect("valid MAC");
+                        nic.setMACAddress(&mac);
+                        nic.setAttachment(Some(&attachment));
+                        configuration
+                            .setNetworkDevices(&configuration.networkDevices().arrayByAddingObject(&nic));
+                    }
+                }
                 set_disks(&configuration, &spec.disk, spec.seed.as_deref())?;
                 set_guest_devices(&configuration, &spec.shares);
                 // Safety: the assembled configuration has not been used to create a machine yet.

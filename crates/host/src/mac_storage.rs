@@ -2,6 +2,7 @@
 //! Snapshots and images each keep them in a directory. The machine is held stopped while they
 //! are copied. On APFS, std::fs::copy clones their blocks.
 
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,50 @@ pub(crate) const AUX: &str = "AuxiliaryStorage";
 pub(crate) const MODEL: &str = "hardware-model.bin";
 const RESTORE: &str = ".restore-macos";
 pub(super) const MANIFEST: &str = "image.json";
+
+/// The resource floors Apple reports for a restore image and its selected hardware model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MacRequirements {
+    pub cpus: u32,
+    pub memory: u64,
+}
+
+impl MacRequirements {
+    const FILE: &str = "restore-requirements.json";
+
+    pub fn read(directory: &Path) -> Result<Option<Self>> {
+        let path = directory.join(Self::FILE);
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+                Error::new(
+                    ErrorCode::Io,
+                    format!("Could not read {}: {error}", path.display()),
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).at("read", &path),
+        }
+    }
+
+    pub fn write(self, directory: &Path) -> Result<()> {
+        let path = directory.join(Self::FILE);
+        fs::write(&path, serde_json::to_vec(&self).expect("plain data")).at("write", &path)
+    }
+
+    pub fn check(self, cpus: u32, memory: u64) -> Result<()> {
+        if cpus < self.cpus || memory < self.memory {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "This macOS image requires at least {} CPUs and {} MiB of memory.",
+                    self.cpus,
+                    self.memory.div_ceil(1 << 20)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn image_dir(store: &Store, name: &str) -> PathBuf {
     store.root().join("images").join(format!("{name}.macos"))
@@ -192,6 +237,7 @@ pub(crate) fn create_from_image(
     image: &SavedImage,
     directory: &Path,
     disk_size: u64,
+    expected_model: Option<&[u8]>,
 ) -> Result<()> {
     check_name(&image.name)?;
     let _changing = store.lock()?;
@@ -202,6 +248,15 @@ pub(crate) fn create_from_image(
         ));
     }
     let source = image_dir(store, &image.name);
+    if let Some(model) = expected_model {
+        let path = source.join(MODEL);
+        if fs::read(&path).at("read", &path)? != model {
+            return Err(Error::new(
+                ErrorCode::Image,
+                "This restore image selects a different Mac hardware model. Supply the original IPSW.",
+            ));
+        }
+    }
     let size = fs::metadata(source.join(DISK)).at("read", &source)?.len();
     if size != image.disk_size || disk_size < size {
         return Err(Error::new(
@@ -272,6 +327,10 @@ mod tests {
         let image = SavedImage {
             name: "desktop".into(),
             os: GuestOs::Macos,
+            mac_requirements: Some(MacRequirements {
+                cpus: 2,
+                memory: 4 << 30,
+            }),
             kind: ImageKind::Saved,
             layer: String::new(),
             arch: "arm64".into(),
@@ -297,14 +356,21 @@ mod tests {
         assert!(saved::find(&store, "desktop").unwrap().is_none());
         let staged = store.stage().unwrap();
         assert_eq!(
-            create_from_image(&store, &image, &staged.directory, 2)
+            create_from_image(&store, &image, &staged.directory, 4, Some(b"other model"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Image
+        );
+        assert!(!staged.directory.join(DISK).exists());
+        assert_eq!(
+            create_from_image(&store, &image, &staged.directory, 2, None)
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
         );
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            create_from_image(&store, &image, &staged.directory, 4).unwrap();
+            create_from_image(&store, &image, &staged.directory, 4, Some(b"hardware")).unwrap();
             assert_eq!(fs::read(staged.directory.join(DISK)).unwrap(), b"mac\0");
             assert_eq!(fs::read(staged.directory.join(AUX)).unwrap(), b"firmware");
             assert_eq!(fs::read(staged.directory.join(MODEL)).unwrap(), b"hardware");

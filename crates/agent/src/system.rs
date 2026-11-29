@@ -3,6 +3,7 @@
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use proto::agent::{Address, GuestInfo, Setup, SetupState};
@@ -69,7 +70,8 @@ fn system_name() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn system_name() -> Option<String> {
-    let output = Command::new("/usr/bin/sw_vers")
+    let output = crate::job::child_command("/usr/bin/sw_vers")
+        .ok()?
         .arg("-productVersion")
         .output()
         .ok()?;

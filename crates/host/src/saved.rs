@@ -36,6 +36,8 @@ pub(crate) struct SavedImage {
     pub kind: ImageKind,
     #[serde(default)]
     pub os: GuestOs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_requirements: Option<crate::mac_storage::MacRequirements>,
     /// The SHA-256 of a sealed Linux layer, empty for macOS image directories.
     pub layer: String,
     /// `arm64` or `x86-64`.
@@ -114,25 +116,38 @@ pub(crate) fn find(store: &Store, name: &str) -> Result<Option<SavedImage>> {
     if check_name(name).is_err() {
         return Ok(None);
     }
+    let note = path(store, name);
     let bundle = mac_storage::image_dir(store, name);
-    if bundle.is_dir() {
-        let mut image = read(&bundle.join(mac_storage::MANIFEST))?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Image,
-                format!("The macOS image \"{name}\" has no manifest."),
-            )
-        })?;
-        if image.os != GuestOs::Macos {
+    if bundle.try_exists().at("find", &bundle)? {
+        if note.try_exists().at("find", &note)? {
             return Err(Error::new(
                 ErrorCode::Image,
-                format!("The image \"{name}\" has the wrong operating system."),
+                format!(
+                    "Both a Linux image and a macOS image are named \"{name}\". Rename the {name}.macos directory in the image store to an unused name ending in .macos."
+                ),
             ));
         }
-        // The directory's name is authoritative, including after an atomic rename.
-        image.name = name.to_owned();
-        return Ok(Some(image));
+        return read_bundle(&bundle, name).map(Some);
     }
-    read(&path(store, name))
+    read(&note)
+}
+
+fn read_bundle(bundle: &Path, name: &str) -> Result<SavedImage> {
+    let mut image = read(&bundle.join(mac_storage::MANIFEST))?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Image,
+            format!("The macOS image \"{name}\" has no manifest."),
+        )
+    })?;
+    if image.os != GuestOs::Macos {
+        return Err(Error::new(
+            ErrorCode::Image,
+            format!("The image \"{name}\" has the wrong operating system."),
+        ));
+    }
+    // The directory's name is authoritative, including after an atomic rename.
+    image.name = name.to_owned();
+    Ok(image)
 }
 
 fn read(path: &Path) -> Result<Option<SavedImage>> {
@@ -155,11 +170,15 @@ pub(crate) fn all(store: &Store) -> Vec<SavedImage> {
         .flatten()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json" || extension == "macos")
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            check_name(name).ok()?;
+            match path.extension()?.to_str()? {
+                "json" => read(&path).ok().flatten(),
+                "macos" => read_bundle(&path, name).ok(),
+                _ => None,
+            }
         })
-        .filter_map(|path| find(store, path.file_stem()?.to_str()?).ok().flatten())
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
@@ -249,6 +268,7 @@ mod tests {
             name: name.into(),
             kind: ImageKind::Saved,
             os: GuestOs::Linux,
+            mac_requirements: None,
             layer: "00".repeat(32),
             arch: images::ARCH.into(),
             user: "username".into(),
@@ -295,6 +315,41 @@ mod tests {
         assert_eq!(names, ["app", "web"]);
         remove(&store, "web").unwrap();
         assert_eq!(find(&store, "web").unwrap(), None);
+        std::fs::remove_dir_all(store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_shared_name_keeps_both_images_and_the_linux_layer() {
+        let store = store("collision");
+        let linux = image("same");
+        write(&store, &linux).unwrap();
+        let layer = layers::path(&store, &linux.hash().unwrap());
+        std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        std::fs::write(&layer, b"referenced").unwrap();
+        let bundle = mac_storage::image_dir(&store, "same");
+        std::fs::create_dir(&bundle).unwrap();
+        let mac = SavedImage {
+            os: GuestOs::Macos,
+            layer: String::new(),
+            ..linux.clone()
+        };
+        std::fs::write(
+            bundle.join(mac_storage::MANIFEST),
+            serde_json::to_vec(&mac).unwrap(),
+        )
+        .unwrap();
+
+        let both = all(&store);
+        assert_eq!(both.len(), 2);
+        assert!(both.contains(&linux) && both.contains(&mac));
+        assert_eq!(find(&store, "same").unwrap_err().code, ErrorCode::Image);
+        layers::sweep(&store).unwrap();
+        assert!(layer.exists());
+        std::fs::rename(bundle, mac_storage::image_dir(&store, "desktop")).unwrap();
+        mac_storage::remove_image(&store, "desktop").unwrap();
+        layers::sweep(&store).unwrap();
+        assert!(layer.exists());
+        assert_eq!(find(&store, "same").unwrap(), Some(linux));
         std::fs::remove_dir_all(store.root()).unwrap();
     }
 

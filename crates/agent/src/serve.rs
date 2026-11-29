@@ -83,9 +83,8 @@ impl Agent {
             ),
             Job::Shutdown => {
                 #[cfg(target_os = "macos")]
-                let result = std::process::Command::new("/sbin/shutdown")
-                    .args(["-h", "now"])
-                    .spawn()
+                let result = crate::job::child_command("/sbin/shutdown")
+                    .and_then(|mut command| command.args(["-h", "now"]).spawn())
                     .map(|mut shutdown| {
                         std::thread::spawn(move || {
                             let _ = shutdown.wait();

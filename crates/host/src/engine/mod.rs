@@ -26,6 +26,8 @@ pub(crate) struct Spec {
     /// Initial account credentials for Apple's first-boot provisioning.
     #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
     pub provisioning: Option<(String, String)>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub bootstrap_network: Option<OwnedFd>,
     /// The machine's, which names the sockets that don't fit in its folder.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub id: String,
@@ -96,12 +98,14 @@ pub(crate) trait Engine: Send + Sync {
 /// A native guest display, serviced by the process main thread.
 pub(crate) trait Window {
     fn pump(&self);
+    /// Replies on the UI thread after a requested shutdown has finished or failed.
+    fn quit_reply(&self) -> Box<dyn Fn(bool) + Send>;
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use mac::guest::{
-    mac_image_version, mac_install, mac_latest, mac_new_identifier, mac_provisioning, mac_supported,
-    mac_validate_account, mac_validate_resources,
+    mac_image_version, mac_install, mac_latest, mac_new_identifier, mac_provisioning,
+    mac_restore_configuration, mac_supported, mac_validate_account, mac_validate_resources,
 };
 
 pub(crate) fn unsupported_mac() -> Error {
@@ -132,6 +136,11 @@ mod unsupported {
     pub(crate) fn mac_image_version(_: &Path) -> Result<u32> {
         Err(unsupported_mac())
     }
+    pub(crate) fn mac_restore_configuration(
+        _: &Path,
+    ) -> Result<(crate::mac_storage::MacRequirements, Vec<u8>)> {
+        Err(unsupported_mac())
+    }
     pub(crate) fn mac_new_identifier(_: &Path) -> Result<()> {
         Err(unsupported_mac())
     }
@@ -143,7 +152,7 @@ mod unsupported {
         _: u64,
         _: &str,
         _: &mut dyn FnMut(f64),
-    ) -> Result<()> {
+    ) -> Result<crate::mac_storage::MacRequirements> {
         Err(unsupported_mac())
     }
 }

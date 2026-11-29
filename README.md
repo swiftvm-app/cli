@@ -74,6 +74,8 @@ svm stop dev-mac
 
 Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Image archive transfer, shared-folder mounts and VNC desktop commands currently support Linux guests.
 
+When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
+
 ## Release
 
 Run the Release workflow from the Actions tab, or:

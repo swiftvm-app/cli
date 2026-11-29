@@ -4,6 +4,7 @@ use objc2::runtime::AnyClass;
 use objc2_foundation::NSProgress;
 
 use super::*;
+use crate::mac_storage::MacRequirements;
 
 use crate::mac_storage::{AUX as AUXILIARY, DISK, MODEL as HARDWARE};
 const IDENTIFIER: &str = "machine-identifier.bin";
@@ -191,15 +192,7 @@ pub(super) fn configuration(
     }
 }
 
-pub(crate) fn mac_install(
-    directory: &Path,
-    disk_size: u64,
-    ipsw: &Path,
-    cpus: u32,
-    memory: u64,
-    address: &str,
-    progress: &mut dyn FnMut(f64),
-) -> Result<()> {
+pub(crate) fn mac_restore_configuration(ipsw: &Path) -> Result<(MacRequirements, Vec<u8>)> {
     // Safety: requirements and hardware model live through the image callback.
     let (min_cpus, min_memory, model) = image_metadata(Some(ipsw), |image| unsafe {
         let requirements = image.mostFeaturefulSupportedConfiguration().ok_or_else(|| {
@@ -214,15 +207,24 @@ pub(crate) fn mac_install(
             requirements.hardwareModel().dataRepresentation().to_vec(),
         ))
     })?;
-    if (cpus as usize) < min_cpus || memory < min_memory {
-        return Err(Error::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "This macOS restore image requires at least {min_cpus} CPUs and {} MiB of memory.",
-                min_memory.div_ceil(1 << 20)
-            ),
-        ));
-    }
+    let requirements = MacRequirements {
+        cpus: u32::try_from(min_cpus).map_err(|_| failed("The restore image requires too many CPUs."))?,
+        memory: min_memory,
+    };
+    Ok((requirements, model))
+}
+
+pub(crate) fn mac_install(
+    directory: &Path,
+    disk_size: u64,
+    ipsw: &Path,
+    cpus: u32,
+    memory: u64,
+    address: &str,
+    progress: &mut dyn FnMut(f64),
+) -> Result<MacRequirements> {
+    let (requirements, model) = mac_restore_configuration(ipsw)?;
+    requirements.check(cpus, memory)?;
     let disk = directory.join(DISK);
     std::fs::File::create_new(&disk)
         .and_then(|file| file.set_len(disk_size))
@@ -294,7 +296,7 @@ pub(crate) fn mac_install(
                             failed("The macOS installer did not release the machine's firmware.")
                         })?;
                     progress(1.0);
-                    return Ok(());
+                    return Ok(requirements);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => break,
@@ -303,7 +305,8 @@ pub(crate) fn mac_install(
     }
     finished
         .recv()
-        .map_err(|_| failed("The macOS installer stopped without reporting its result."))?
+        .map_err(|_| failed("The macOS installer stopped without reporting its result."))??;
+    Ok(requirements)
 }
 
 #[cfg(test)]

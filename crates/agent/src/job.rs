@@ -26,6 +26,43 @@ const LOOK_UP: Duration = Duration::from_millis(100);
 /// How long the host gets to hang up once the job has ended.
 const HANG_UP_GRACE: Duration = Duration::from_secs(5);
 
+/// Starts a child with only its standard streams inherited from the agent.
+pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::io::Result<Command> {
+    let command = Command::new(program);
+    #[cfg(target_os = "macos")]
+    let mut command = command;
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin accepts a socket and sets CLOEXEC in separate calls. A fork on another
+        // thread can see the descriptor in between. Cover that window in the child, even
+        // when the command runs as the agent's own user. Leave Rust's exec error pipe usable.
+        let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        if limit < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Safety: only async-signal-safe fcntl and errno access run after fork.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in 3..limit.min(i32::MAX as _) as i32 {
+                    loop {
+                        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+                            break;
+                        }
+                        let error = std::io::Error::last_os_error();
+                        match error.raw_os_error() {
+                            Some(libc::EBADF) => break,
+                            Some(libc::EINTR) => continue,
+                            _ => return Err(error),
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(command)
+}
+
 /// The command that `exec` asks for, ready to start.
 fn command(exec: &Exec) -> Result<Command, Error> {
     let Some((program, arguments)) = exec.arguments.split_first() else {
@@ -52,7 +89,12 @@ fn command(exec: &Exec) -> Result<Command, Error> {
             format!("There is no folder {} in the guest.", directory.display()),
         ));
     }
-    let mut command = Command::new(program);
+    let mut command = child_command(program).map_err(|error| {
+        Error::new(
+            ErrorCode::Io,
+            format!("Could not prepare the guest command: {error}"),
+        )
+    })?;
     command
         .args(arguments)
         .env_clear()
@@ -295,6 +337,33 @@ pub fn run_self(stream: UnixStream, program: &Path, arguments: &[&str], user: St
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_commands_inherit_only_their_standard_streams() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // Safety: F_DUPFD gives the test an owned descriptor with CLOEXEC cleared.
+        let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 32) };
+        assert!(raw >= 32);
+        let _inheritable = unsafe { OwnedFd::from_raw_fd(raw) };
+        let user = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let exec = Exec {
+            arguments: vec![
+                "/bin/test".into(),
+                "!".into(),
+                "-e".into(),
+                format!("/dev/fd/{raw}"),
+            ],
+            user: String::from_utf8(user.stdout).unwrap().trim().into(),
+            directory: Some("/".into()),
+            environment: Default::default(),
+            timeout: None,
+        };
+        assert!(command(&exec).unwrap().status().unwrap().success());
+    }
 
     #[test]
     fn switching_accounts_keeps_the_requested_program_and_its_environment() {

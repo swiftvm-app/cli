@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the guest tools from the read-only SVMTOOLS volume.
+# Install the guest tools from the read-only guest tools volume.
 set -eu
 cd "$(dirname "$0")"
 if [ "$(id -u)" != 0 ]; then
