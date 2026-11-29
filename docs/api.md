@@ -151,8 +151,8 @@ What the agent in a running guest reports:
 | `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
-| `start <machine> [--gui]` | `{"machine": Machine}` |
-| `stop <machine>` | `{"machine": Machine}` |
+| `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
+| `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
 | `share <machine> <folder> [--name <name>] [--read-only]` | `{"share": Share}`. Without a name, the share is named after the folder's last part. A running machine gets it at once: the answer comes once the guest has mounted it, or once that has been asked of a guest that is still starting. A machine started by an older build gets it at its next start, and the command fails with `protocol` |
 | `unshare <machine> <name>` | `{"unshared": "<name>"}`. A running machine lets go of it at once, or, if an older build started it, at its next start, and the command fails with `protocol` |
@@ -176,7 +176,9 @@ What the agent in a running guest reports:
 | `disk info <machine>` | `{"machine": "<machine>", "layers": [...]}`: each layer's `path`, `hash`, `sealed`, `capacity`, `file_bytes`, `used_by`, `contents` |
 | `disk check <machine>` | `{"layers": [{"path": "...", "problems": [...]}]}` |
 
-`console`, `ssh`, `tunnel` and `mcp` connect a terminal or a program to the guest, and print no JSON.
+To restart `dev` through the JSON API, run `svm stop dev --json` and, after it succeeds, `svm start dev --json`. Use `svm wait dev --json` if the next command needs the guest to be ready.
+
+`console`, `ssh` and `tunnel` stream guest data directly. `svm mcp` exchanges JSON-RPC messages over standard input and output. To restart `dev` through MCP, call `vm_power` with `{"machine":"dev","action":"restart"}`.
 
 ### Long-running commands
 
