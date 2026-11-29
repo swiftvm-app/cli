@@ -358,6 +358,14 @@ fn section(ui: Ui, title: &str, body: String) -> String {
     format!("{}\n{body}", ui.paint(Tone::Heading, title))
 }
 
+fn restart_example(ui: Ui) -> String {
+    section(
+        ui,
+        "Restart a machine",
+        ui.command(&format!("{NAME} stop dev && {NAME} start dev")),
+    )
+}
+
 pub fn overview(ui: Ui) -> String {
     let groups: Vec<_> = GROUPS
         .iter()
@@ -397,6 +405,7 @@ pub fn overview(ui: Ui) -> String {
         ),
         section(ui, "Commands", ui.pairs(&groups)),
         section(ui, "Quick start", examples),
+        restart_example(ui),
         section(
             ui,
             "Options",
@@ -535,6 +544,7 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 invocation(ui, "create", "debian-13 --name dev --memory 2G"),
             ));
         }
+        "start" | "stop" => sections.push(restart_example(ui)),
         "exec" => sections.push(section(ui, "Example", invocation(ui, "exec", "dev -- uname -a"))),
         "mcp" => {
             sections.push(section(
@@ -551,7 +561,11 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                     "    ",
                 ),
             ));
-            sections.push(ui.wrap("Start with vm_list. Desktop tools need a machine created with a desktop script such as --script xfce.", "", ""));
+            sections.push(ui.wrap(
+                r#"Start with vm_list. To restart dev, call vm_power with {"machine":"dev","action":"restart"}. Desktop tools need a machine created with a desktop script such as --script xfce."#,
+                "",
+                "",
+            ));
         }
         _ => {}
     }

@@ -44,6 +44,8 @@ svm ssh dev
 svm help
 ```
 
+To restart the `svm` machine named `dev`, run `svm stop dev && svm start dev`. From an MCP client connected to `svm mcp`, call `vm_power` with `{"machine":"dev","action":"restart"}`. The SwiftVM app uses `swiftvm restart <machine>` for its own machines.
+
 Use `svm help create` or `svm image save --help` for command options and examples.
 Terminal output uses color automatically. Set `NO_COLOR=1` for plain text.
 

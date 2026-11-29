@@ -168,7 +168,7 @@ pub fn definitions() -> Vec<Value> {
         }),
         tool(
             "vm_power",
-            "Start, shut down, restart or force-stop a machine, or wait until it has started and its setup scripts have run.",
+            "Start, stop or force-stop the named machine. Restart stops it and starts it again. Stop and restart allow up to 30 seconds for guest shutdown before cutting power. Wait returns when the guest has booted and finished its setup scripts.",
             json!({
                 "action": {"type": "string", "enum": ["start", "stop", "force-stop", "restart", "wait"]},
                 "timeout": {"type": "number", "description": "For wait: seconds, 300 by default"},
