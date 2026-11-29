@@ -175,6 +175,46 @@ pub(crate) fn fetch_file(
     Ok(file)
 }
 
+/// Restore images have Apple signatures checked by Virtualization. Name each cached file by
+/// its full URL so partial downloads from different releases can never be combined.
+pub(crate) fn fetch_ipsw(
+    cache: &Path,
+    url: &str,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<(PathBuf, u32)> {
+    let directory = cache.join("restore");
+    std::fs::create_dir_all(&directory).at("create", &directory)?;
+    let mut hash = graviola::hashing::sha2::Sha256Context::new();
+    hash.update(url.as_bytes());
+    let file = directory.join(format!("{}.ipsw", hex(&hash.finish())));
+    let lock = beside(&file, ".lock");
+    let _downloading = Lock::take(&lock).at("lock", &lock)?;
+    if file.is_file() {
+        if let Ok(version) = crate::engine::mac_image_version(&file) {
+            return Ok((file, version));
+        }
+        std::fs::remove_file(&file).at("remove", &file)?;
+    }
+    let partial = file.with_extension("partial.ipsw");
+    download(&agent(), url, &partial, progress)?;
+    let version = crate::engine::mac_image_version(&partial).inspect_err(|_| {
+        _ = std::fs::remove_file(&partial);
+    })?;
+    std::fs::rename(&partial, &file).at("publish", &file)?;
+    Ok((file, version))
+}
+
+pub(crate) fn has_ipsw(cache: &Path) -> bool {
+    std::fs::read_dir(cache.join("restore")).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_suffix(".ipsw")
+                    .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        })
+    })
+}
+
 fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls_graviola::default_provider()))

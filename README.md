@@ -1,6 +1,6 @@
 # svm
 
-Creates and runs Linux virtual machines for AI agents, on macOS and Linux, on arm64 and x86-64. No daemon: each running machine is a process of its own.
+Run Linux virtual machines on macOS and Linux, and macOS virtual machines on Apple silicon Macs. Each running machine has its own process.
 
 ![svm creating, starting and running commands in a Debian machine](docs/demo.gif)
 
@@ -48,6 +48,33 @@ Use `svm help create` or `svm image save --help` for command options and example
 Terminal output uses color automatically. Set `NO_COLOR=1` for plain text.
 
 Apps use `--json`, described in [docs/api.md](docs/api.md).
+
+## Run a macOS guest
+
+On an Apple silicon Mac, install from Apple’s latest compatible restore image and open Setup Assistant.
+
+```sh
+svm create macos --name dev-mac --user developer
+svm start dev-mac --gui
+```
+
+To use an existing download, add `--ipsw /path/to/UniversalMac_Restore.ipsw` to `create`. Each new Mac defaults to 8 GiB of memory and a 64 GiB sparse disk.
+
+In Setup Assistant, give the account the short name specified at creation. Open Terminal **inside the guest** and run `sudo sh /Volumes/SVMTOOLS/install.sh`. For `svm ssh`, also enable **Remote Login** in System Settings → General → Sharing.
+
+With macOS 27 or later on both host and guest, adding `--password` to `create macos` provisions the account, enables Remote Login, and installs the tools on first boot. A plain `start` runs the guest headlessly.
+
+```sh
+svm wait dev-mac
+svm exec dev-mac -- sw_vers
+svm cp README.md dev-mac:README.md
+svm ssh dev-mac
+svm stop dev-mac
+```
+
+Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Image archive transfer, shared-folder mounts and VNC desktop commands currently support Linux guests.
+
+When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
 
 ## Release
 

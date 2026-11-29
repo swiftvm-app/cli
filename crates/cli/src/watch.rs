@@ -153,6 +153,7 @@ mod tests {
             pid: None,
             problem: None,
             id: "0".into(),
+            os: host::GuestOs::Linux,
             image: "debian-13".into(),
             arch: "arm64".into(),
             cpus: 2,

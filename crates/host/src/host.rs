@@ -1,6 +1,8 @@
 //! What the command does, as a library: the store, the images and the machines' processes
 //! put together.
 
+mod macos;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -14,13 +16,14 @@ use serde::Serialize;
 use crate::engine;
 use crate::images::{self, ARCH};
 use crate::lock::Lock;
+use crate::mac_storage;
 use crate::paths::socket_path;
 use crate::process::SEED_FILE;
 use crate::saved::{self, ImageKind, SavedImage};
 use crate::scripts::Script;
 use crate::seed::{self, Seed};
 use crate::shares::{self, ShareInfo};
-use crate::store::{self, Automatic, Config, DiskConfig, DiskFormat, LOCK, Snapshot, Store};
+use crate::store::{self, Automatic, Config, DiskConfig, DiskFormat, GuestOs, LOCK, Snapshot, Store};
 use crate::{
     AGENT, Context, Error, ErrorCode, NAME, Result, client, download, guest, layers, now, random_hex,
 };
@@ -40,6 +43,7 @@ const EXPORTED_LAYER: &str = "image.layer";
 /// What a machine is created from.
 enum Source {
     Catalog(images::Image),
+    Macos,
     Saved(SavedImage),
 }
 
@@ -54,6 +58,8 @@ pub struct Host {
 pub struct CreateOptions {
     /// An image of the catalog: `debian-13`.
     pub image: String,
+    /// An Apple restore image for a fresh macOS installation.
+    pub ipsw: Option<PathBuf>,
     pub name: Option<String>,
     pub cpus: Option<u32>,
     /// In bytes.
@@ -105,6 +111,8 @@ pub enum Progress {
     /// The image is being made into the layer that its machines' disks are built on, from 0 to
     /// 1. That is done once for each image.
     WritingDisk { fraction: f64 },
+    /// Apple's restore installer is writing the guest disk.
+    Installing { fraction: f64 },
     /// A machine's disk is being compressed into an image, from 0 to 1.
     Compressing { fraction: f64 },
     /// An image is being read from a file, from 0 to 1.
@@ -133,6 +141,7 @@ pub struct Machine {
     pub problem: Option<String>,
     pub id: String,
     pub image: String,
+    pub os: GuestOs,
     pub arch: String,
     pub cpus: u32,
     /// In bytes.
@@ -160,6 +169,7 @@ pub struct ImageSummary {
     /// The system, for an image of the catalog. What it was made of, for one made from a machine.
     pub name: String,
     pub kind: ImageKind,
+    pub os: GuestOs,
     /// It is on this computer: downloaded, or made here.
     pub cached: bool,
     /// What its layer takes up on this computer, in bytes. Only for one made from a machine.
@@ -254,6 +264,7 @@ struct Held {
     top: PathBuf,
     lock: Lock,
     was_running: bool,
+    gui: bool,
 }
 
 fn no_snapshot(name: &str, snapshot: &str) -> Error {
@@ -322,6 +333,7 @@ fn summary(store: &Store, directory: &Path, name: &str) -> Machine {
         problem: None,
         id: String::new(),
         image: String::new(),
+        os: GuestOs::Linux,
         arch: String::new(),
         cpus: 0,
         memory: 0,
@@ -343,6 +355,7 @@ fn summary(store: &Store, directory: &Path, name: &str) -> Machine {
             }
             machine.id = config.id;
             machine.image = config.image;
+            machine.os = config.os;
             machine.arch = config.arch;
             machine.cpus = config.cpus;
             machine.memory = config.memory;
@@ -423,6 +436,7 @@ impl Host {
         let mut found: Vec<ImageSummary> = images::catalog()
             .into_iter()
             .map(|image| ImageSummary {
+                os: GuestOs::Linux,
                 cached: download::cached(&self.cache, &image).is_some(),
                 id: image.id,
                 name: image.name,
@@ -432,14 +446,30 @@ impl Host {
                 created: None,
             })
             .collect();
+        if engine::mac_supported() && matches!(saved::find(&self.store, "macos"), Ok(None)) {
+            found.push(ImageSummary {
+                id: "macos".into(),
+                name: "macOS".into(),
+                os: GuestOs::Macos,
+                kind: ImageKind::Catalog,
+                cached: download::has_ipsw(&self.cache),
+                size: None,
+                user: None,
+                created: None,
+            });
+        }
         found.extend(
             saved::all(&self.store)
                 .into_iter()
                 .filter(|image| all || image.kind != ImageKind::Automatic)
                 .map(|image| {
-                    let layer = image.hash().ok().map(|hash| layers::path(&self.store, &hash));
+                    let layer = match image.os {
+                        GuestOs::Macos => Some(crate::mac_storage::image_disk(&self.store, &image)),
+                        GuestOs::Linux => image.hash().ok().map(|hash| layers::path(&self.store, &hash)),
+                    };
                     ImageSummary {
                         name: image.description(),
+                        os: image.os,
                         cached: layer.as_ref().is_some_and(|layer| layer.is_file()),
                         size: layer.as_deref().map(allocated),
                         id: image.name,
@@ -472,6 +502,7 @@ impl Host {
         }
         match saved::find(&self.store, name)? {
             Some(image) => Ok(Source::Saved(image)),
+            None if name == "macos" => Ok(Source::Macos),
             None => Err(Error::new(
                 ErrorCode::NotFound,
                 format!("There is no image called \"{name}\". `{NAME} images` lists them."),
@@ -493,6 +524,19 @@ impl Host {
             if self.store.directory(name).exists() {
                 return Err(store::already_exists(name));
             }
+        }
+        match &source {
+            Source::Macos => return self.create_mac(options, None, progress),
+            Source::Saved(saved) if saved.os == GuestOs::Macos => {
+                return self.create_mac(options, Some(saved), progress);
+            }
+            _ if options.ipsw.is_some() => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "--ipsw applies only to create macos.",
+                ));
+            }
+            _ => {}
         }
         let mut shares = Vec::new();
         for folder in &options.shares {
@@ -535,6 +579,7 @@ impl Host {
         // The sealed layer that the machine's disk is built on, and whether the system on it has
         // run before as another machine.
         let (parent, user, disk, automatic, copy) = match &source {
+            Source::Macos => unreachable!("macOS uses the restore installer"),
             Source::Saved(image) => {
                 if image.arch != ARCH {
                     return Err(Error::new(
@@ -640,8 +685,9 @@ impl Host {
                 format!("The image \"{}\" was deleted in the meantime.", options.image),
             ));
         }
-        let mut config = Config {
+        let config = Config {
             version: store::CONFIG_VERSION,
+            os: GuestOs::Linux,
             id: random_hex(16)?,
             name: String::new(),
             image: options.image.clone(),
@@ -662,41 +708,58 @@ impl Host {
             shares,
         };
 
+        self.publish_machine(
+            &mut staged,
+            config,
+            options.name.as_deref(),
+            |config, directory| {
+                let seed = Seed {
+                    host_name: &config.name,
+                    instance_id: &config.id,
+                    user: &config.user,
+                    password: options.password.as_deref(),
+                    mac_address: &config.mac_address,
+                    agent: AGENT,
+                    uid: account_id(),
+                    // A system that has run before has run its scripts.
+                    scripts: if copy { &[] } else { &scripts },
+                };
+                seed.write(&directory.join(SEED_FILE))
+            },
+        )
+    }
+
+    fn publish_machine(
+        &self,
+        staged: &mut store::Staged,
+        mut config: Config,
+        requested_name: Option<&str>,
+        prepare: impl Fn(&Config, &Path) -> Result<()>,
+    ) -> Result<Machine> {
         // A machine without a name is called after its image: debian-13, debian-13-2 and so on.
-        let base: String = options
+        let base: String = config
             .image
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let mut number = 1;
         loop {
-            let name = match &options.name {
-                Some(name) => name.clone(),
+            let name = match requested_name {
+                Some(name) => name.to_owned(),
                 None if number == 1 => base.clone(),
                 None => format!("{base}-{number}"),
             };
             number += 1;
-            if options.name.is_none() && self.store.directory(&name).exists() {
+            if requested_name.is_none() && self.store.directory(&name).exists() {
                 continue;
             }
             config.name = name.clone();
-            let seed = Seed {
-                host_name: &name,
-                instance_id: &config.id,
-                user: &config.user,
-                password: options.password.as_deref(),
-                mac_address: &config.mac_address,
-                agent: AGENT,
-                uid: account_id(),
-                // A system that has run before has run its scripts.
-                scripts: if copy { &[] } else { &scripts },
-            };
-            seed.write(&staged.directory.join(SEED_FILE))?;
+            prepare(&config, &staged.directory)?;
             config.save(&staged.directory)?;
-            match self.store.publish(&mut staged, &name) {
+            match self.store.publish(staged, &name) {
                 Ok(directory) => return Ok(summary(&self.store, &directory, &name)),
                 // Someone else took the name in the meantime. Another one will do.
-                Err(error) if error.code == ErrorCode::AlreadyExists && options.name.is_none() => {}
+                Err(error) if error.code == ErrorCode::AlreadyExists && requested_name.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -705,11 +768,34 @@ impl Host {
     /// Starts the machine and returns once it has started, which is before its system is up. A
     /// machine that is running already is left as it is.
     pub fn start(&self, name: &str) -> Result<Machine> {
+        self.start_with_gui(name, false)
+    }
+
+    /// Starts a machine with an optional native macOS guest window.
+    pub fn start_with_gui(&self, name: &str, gui: bool) -> Result<Machine> {
         let directory = self.store.find(name)?;
         let config = Config::load(&directory)?;
+        if gui && config.os != GuestOs::Macos {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "--gui requires a macOS guest.",
+            ));
+        }
+        if config.os == GuestOs::Macos {
+            macos::check_host()?;
+        }
+        let started_machine = || {
+            if gui && !client::process_file(&directory).is_some_and(|process| process.gui) {
+                return Err(Error::new(
+                    ErrorCode::Running,
+                    "The machine is running headlessly. Stop it before starting with --gui.",
+                ));
+            }
+            self.machine(name)
+        };
         if client::is_running(&directory) {
             match client::status(&directory) {
-                Ok(_) => return self.machine(name),
+                Ok(_) => return started_machine(),
                 // The lock was someone else's, who has let go of it: a start that failed, or a
                 // deletion, after which the machine is no longer found.
                 Err(error) if error.code == ErrorCode::NotRunning => {
@@ -728,7 +814,7 @@ impl Host {
             ));
         }
         engine::prepare(&self.cache, &mut |_, _| {})?;
-        match client::start(&self.program, &directory) {
+        match client::start(&self.program, &directory, gui) {
             // Someone else was starting it at the same moment, which is as good if they managed.
             Err(error) if error.code == ErrorCode::Running => match client::status(&directory) {
                 Ok(_) => {}
@@ -745,7 +831,7 @@ impl Host {
             },
             started => started?,
         }
-        self.machine(name)
+        started_machine()
     }
 
     /// Turns the machine off: asks its guest to shut down, and cuts the power if it hasn't after
@@ -840,6 +926,12 @@ impl Host {
         let directory = self.store.find(name)?;
         let share = shares::new(folder, share_name, read_only)?;
         Config::update(&directory, |config| {
+            if config.os == GuestOs::Macos {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Automatic shared-folder mounts require a Linux guest.",
+                ));
+            }
             shares::add(&mut config.shares, share.clone(), name)
         })?;
         match self.apply_shares(&directory) {
@@ -895,13 +987,25 @@ impl Host {
     fn hold_stopped(&self, name: &str) -> Result<Held> {
         let directory = self.store.find(name)?;
         let config = Config::load(&directory)?;
-        if config.disk.format != DiskFormat::Layer {
+        if config.disk.format != DiskFormat::Layer && config.os != GuestOs::Macos {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 format!("\"{name}\" has a raw disk, which has no layers."),
             ));
         }
+        if config.os == GuestOs::Macos
+            && directory
+                .join(crate::process::PENDING_ACCOUNT)
+                .try_exists()
+                .at("read", &directory)?
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "The Mac's account is still being set up. Wait for setup to finish before taking a snapshot or saving an image.",
+            ));
+        }
         let was_running = running_process(&directory).is_some();
+        let gui = was_running && client::process_file(&directory).is_some_and(|process| process.gui);
         if was_running {
             client::stop(&directory, false, None)?;
         }
@@ -921,13 +1025,18 @@ impl Host {
         self.store.find(name)?;
         let config = Config::load(&directory)?;
         let top = directory.join(&config.disk.file);
-        layers::recover(&self.store, &top)?;
+        if config.os == GuestOs::Macos {
+            mac_storage::recover(&directory)?;
+        } else {
+            layers::recover(&self.store, &top)?;
+        }
         Ok(Held {
             directory,
             config,
             top,
             lock: stopped,
             was_running,
+            gui,
         })
     }
 
@@ -935,7 +1044,7 @@ impl Host {
     fn release(&self, name: &str, held: Held) -> Result<()> {
         drop(held.lock);
         if held.was_running {
-            self.start(name)?;
+            self.start_with_gui(name, held.gui)?;
         }
         Ok(())
     }
@@ -953,8 +1062,18 @@ impl Host {
     /// running is shut down for it, and started again.
     pub fn snapshot(&self, name: &str, snapshot: &str) -> Result<SnapshotInfo> {
         check_snapshot_name(snapshot)?;
+        let directory = self.store.find(name)?;
         let taken_already = |config: &Config| {
-            if config.snapshots.iter().any(|taken| taken.name == snapshot) {
+            let exists = if config.os == GuestOs::Macos {
+                directory
+                    .join("snapshots")
+                    .join(snapshot)
+                    .try_exists()
+                    .at("read", &directory)?
+            } else {
+                config.snapshots.iter().any(|taken| taken.name == snapshot)
+            };
+            if exists {
                 return Err(Error::new(
                     ErrorCode::AlreadyExists,
                     format!("\"{name}\" has a snapshot called \"{snapshot}\" already."),
@@ -962,8 +1081,15 @@ impl Host {
             }
             Ok(())
         };
-        taken_already(&Config::load(&self.store.find(name)?)?)?;
+        taken_already(&Config::load(&directory)?)?;
         let held = self.hold_stopped(name)?;
+        if held.config.os == GuestOs::Macos {
+            let result = self
+                .store
+                .lock()
+                .and_then(|_lock| mac_storage::snapshot(&held.directory, snapshot));
+            return self.release_after(name, held, result);
+        }
         let taken = (|| {
             taken_already(&held.config)?;
             let hash = layers::seal_top(&self.store, &held.top)?;
@@ -994,7 +1120,12 @@ impl Host {
 
     /// The machine's snapshots, oldest first.
     pub fn snapshots(&self, name: &str) -> Result<Vec<SnapshotInfo>> {
-        let config = Config::load(&self.store.find(name)?)?;
+        let directory = self.store.find(name)?;
+        let config = Config::load(&directory)?;
+        if config.os == GuestOs::Macos {
+            let _lock = self.store.lock()?;
+            return mac_storage::snapshots(&directory);
+        }
         Ok(config
             .snapshots
             .iter()
@@ -1015,6 +1146,16 @@ impl Host {
     /// is lost; the machine's other snapshots stay. A machine that is running is shut down for
     /// it, and started again.
     pub fn revert(&self, name: &str, snapshot: &str) -> Result<()> {
+        let directory = self.store.find(name)?;
+        if Config::load(&directory)?.os == GuestOs::Macos {
+            mac_storage::find_snapshot(&directory, snapshot)?;
+            let held = self.hold_stopped(name)?;
+            let result = self
+                .store
+                .lock()
+                .and_then(|_lock| mac_storage::revert(&directory, snapshot));
+            return self.release_after(name, held, result);
+        }
         self.find_snapshot(name, snapshot)?;
         let held = self.hold_stopped(name)?;
         let reverted = (|| {
@@ -1061,6 +1202,10 @@ impl Host {
     /// Forgets a snapshot. Its layer stays for as long as the disk is built on it.
     pub fn delete_snapshot(&self, name: &str, snapshot: &str) -> Result<()> {
         let directory = self.store.find(name)?;
+        if Config::load(&directory)?.os == GuestOs::Macos {
+            let _lock = self.store.lock()?;
+            return mac_storage::delete_snapshot(&directory, snapshot);
+        }
         Config::update(&directory, |config| {
             if !config.snapshots.iter().any(|taken| taken.name == snapshot) {
                 return Err(no_snapshot(name, snapshot));
@@ -1084,44 +1229,53 @@ impl Host {
     ) -> Result<ImageSummary> {
         saved::check_new_name(&self.store, image)?;
         let held = self.hold_stopped(name)?;
-        let flattened = layers::flatten(&self.store, &held.top, SAVE_LEVEL, &mut |fraction| {
-            progress(Progress::Compressing { fraction })
-        });
-        let partial = match flattened {
-            Ok(partial) => partial,
-            Err(error) => return self.release_after(name, held, Err(error)),
+        let from = saved::find(&self.store, &held.config.image)
+            .ok()
+            .flatten()
+            .map_or_else(|| held.config.image.clone(), |made| made.from);
+        let mut note = SavedImage {
+            name: image.to_string(),
+            kind: ImageKind::Saved,
+            os: held.config.os,
+            mac_requirements: None,
+            layer: String::new(),
+            arch: held.config.arch.clone(),
+            user: held.config.user.clone(),
+            disk_size: held.config.disk.size,
+            from,
+            scripts: Vec::new(),
+            key: None,
+            created: now(),
         };
-        let from = match images::find(&held.config.image) {
-            Ok(_) => held.config.image.clone(),
-            Err(_) => saved::find(&self.store, &held.config.image)
-                .ok()
-                .flatten()
-                .map_or_else(|| held.config.image.clone(), |made| made.from),
-        };
-        let published = (|| {
-            let _changing = self.store.lock()?;
-            // Someone may have taken the name while the disk was compressed.
-            saved::check_new_name(&self.store, image)?;
-            let hash = layers::publish(&self.store, &partial)?;
-            saved::write(
-                &self.store,
-                &SavedImage {
-                    name: image.to_string(),
-                    kind: ImageKind::Saved,
-                    layer: disk::layer::to_hex(&hash),
-                    arch: held.config.arch.clone(),
-                    user: held.config.user.clone(),
-                    disk_size: held.config.disk.size,
-                    from,
-                    scripts: Vec::new(),
-                    key: None,
-                    created: now(),
-                },
-            )
+        let result = (|| {
+            if note.os == GuestOs::Macos {
+                let _changing = self.store.lock()?;
+                saved::check_new_name(&self.store, image)?;
+                // An older machine installed directly from an IPSW had its allocation checked
+                // by Apple's installer. An older copy may never have been validated.
+                note.mac_requirements = mac_storage::MacRequirements::read(&held.directory)?.or_else(|| {
+                    (held.config.image == "macos").then_some(mac_storage::MacRequirements {
+                        cpus: held.config.cpus,
+                        memory: held.config.memory,
+                    })
+                });
+                return mac_storage::save_image(&self.store, &held.directory, &note);
+            }
+            let partial = layers::flatten(&self.store, &held.top, SAVE_LEVEL, &mut |fraction| {
+                progress(Progress::Compressing { fraction })
+            })?;
+            let published = (|| {
+                let _changing = self.store.lock()?;
+                saved::check_new_name(&self.store, image)?;
+                note.layer = disk::layer::to_hex(&layers::publish(&self.store, &partial)?);
+                saved::write(&self.store, &note)
+            })();
+            if published.is_err() {
+                _ = std::fs::remove_file(partial);
+            }
+            published
         })();
-        if let Err(error) = published {
-            _ = std::fs::remove_file(&partial);
-            // The machine stays as it was, running again if it was.
+        if let Err(error) = result {
             return self.release_after(name, held, Err(error));
         }
         if delete {
@@ -1141,21 +1295,29 @@ impl Host {
 
     /// An image made from a machine, which can be changed.
     fn own_image(&self, image: &str) -> Result<SavedImage> {
-        if images::find(image).is_ok() {
+        // A Linux image saved under this name before macOS was added is still its owner's.
+        if let Some(found) = saved::find(&self.store, image)? {
+            return Ok(found);
+        }
+        if image == "macos" || images::find(image).is_ok() {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!("\"{image}\" is an image of the catalog, which can't be changed."),
             ));
         }
-        saved::find(&self.store, image)?.ok_or_else(|| no_image(image))
+        Err(no_image(image))
     }
 
     /// Deletes an image made from a machine. One that machines are built on is kept.
     pub fn delete_image(&self, image: &str) -> Result<()> {
-        let found = self.own_image(image)?;
-        let hash = found.hash()?;
         {
             let _changing = self.store.lock()?;
+            let found = self.own_image(image)?;
+            if found.os == GuestOs::Macos {
+                // Copies own all of their boot files, including cloned blocks on APFS.
+                return mac_storage::remove_image(&self.store, image);
+            }
+            let hash = found.hash()?;
             let machines = layers::dependents(&self.store, &hash);
             if !machines.is_empty() {
                 return Err(Error::new(
@@ -1175,6 +1337,7 @@ impl Host {
     /// Gives an image made from a machine another name. An automatic one keeps its own: it is
     /// found by it.
     pub fn rename_image(&self, image: &str, name: &str) -> Result<ImageSummary> {
+        let _changing = self.store.lock()?;
         let found = self.own_image(image)?;
         if found.kind == ImageKind::Automatic {
             return Err(Error::new(
@@ -1182,17 +1345,18 @@ impl Host {
                 "An automatic image keeps its name. Save a machine made from it as an image of its own.",
             ));
         }
-        {
-            let _changing = self.store.lock()?;
-            saved::check_new_name(&self.store, name)?;
-            saved::rename(&self.store, &found, name)?;
-        }
+        saved::check_new_name(&self.store, name)?;
+        saved::rename(&self.store, &found, name)?;
+        drop(_changing);
         self.image_summary(name)
     }
 
     /// Writes an image made from a machine to one file, for another computer to import.
     pub fn export_image(&self, image: &str, file: &Path) -> Result<()> {
         let found = self.own_image(image)?;
+        if found.os == GuestOs::Macos {
+            return Err(mac_storage::archive_unsupported());
+        }
         let layer = layers::path(&self.store, &found.hash()?);
         let mut partial = file.as_os_str().to_owned();
         partial.push(".partial");
@@ -1268,6 +1432,9 @@ impl Host {
         drop(note_entry);
         let note: SavedImage =
             serde_json::from_slice(&note).map_err(|error| not_an_image(&error.to_string()))?;
+        if note.os == GuestOs::Macos {
+            return Err(mac_storage::archive_unsupported());
+        }
         if note.arch != ARCH {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -1355,7 +1522,14 @@ impl Host {
     /// A connection to the machine's serial console: what the guest prints comes out of it, and
     /// what is written to it is typed to the guest.
     pub fn console(&self, name: &str) -> Result<UnixStream> {
-        client::console(&self.store.find(name)?)
+        let directory = self.store.find(name)?;
+        if Config::load(&directory)?.os == GuestOs::Macos {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Use start --gui for the macOS display.",
+            ));
+        }
+        client::console(&directory)
     }
 
     /// The folder of the machine called `name`, and the account it was created with.
@@ -1453,6 +1627,7 @@ impl Host {
         progress: &mut dyn FnMut(&GuestInfo),
     ) -> Result<GuestInfo> {
         let directory = self.store.find(name)?;
+        let pending_account = directory.join(crate::process::PENDING_ACCOUNT);
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         loop {
             if running_process(&directory).is_none() {
@@ -1478,7 +1653,11 @@ impl Host {
                             ));
                         }
                         Some(setup) if setup.state != SetupState::Finished => {}
-                        _ if info.booted => return Ok(info),
+                        _ if info.booted
+                            && !pending_account.try_exists().at("check", &pending_account)? =>
+                        {
+                            return Ok(info);
+                        }
                         _ => {}
                     }
                 }
@@ -1647,6 +1826,7 @@ mod tests {
         layer.close().unwrap();
         Config {
             version: store::CONFIG_VERSION,
+            os: GuestOs::Linux,
             id: random_hex(16).unwrap(),
             name: "m".into(),
             image: "debian-13".into(),
@@ -1781,6 +1961,148 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".layer"))
             .collect();
         assert_eq!(layers.len(), 1);
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn mac_image_copies_preserve_and_enforce_the_restore_requirements() {
+        if !engine::mac_supported() {
+            return;
+        }
+        let host = host("mac-image-requirements");
+        let source = host.store.directory("m");
+        Config::update(&source, |config| {
+            config.version = store::MAC_CONFIG_VERSION;
+            config.os = GuestOs::Macos;
+            config.disk = DiskConfig {
+                file: mac_storage::DISK.into(),
+                format: DiskFormat::Raw,
+                size: 512,
+            };
+            Ok(())
+        })
+        .unwrap();
+        for (file, data) in [
+            (mac_storage::DISK, vec![0; 512]),
+            (mac_storage::AUX, vec![1]),
+            (mac_storage::MODEL, vec![2]),
+        ] {
+            std::fs::write(source.join(file), data).unwrap();
+        }
+        let required = mac_storage::MacRequirements {
+            cpus: 2,
+            memory: (4 << 30) + (1 << 20),
+        };
+        required.write(&source).unwrap();
+        host.save_image("m", "original", false, &mut |_| {}).unwrap();
+        let create = |image: &str, name: &str, cpus, memory| {
+            host.create(
+                CreateOptions {
+                    image: image.into(),
+                    name: Some(name.into()),
+                    cpus: Some(cpus),
+                    memory: Some(memory),
+                    ..CreateOptions::default()
+                },
+                &mut |_| {},
+            )
+        };
+        for (cpus, memory) in [(1, required.memory), (2, required.memory - (1 << 20))] {
+            assert_eq!(
+                create("original", "small", cpus, memory).unwrap_err().code,
+                ErrorCode::InvalidArgument
+            );
+            assert!(!host.store.directory("small").exists());
+        }
+        create("original", "copy", required.cpus, required.memory).unwrap();
+        host.save_image("copy", "second", false, &mut |_| {}).unwrap();
+        assert_eq!(host.own_image("second").unwrap().mac_requirements, Some(required));
+        assert_eq!(
+            create("second", "small", 2, 4 << 30).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+
+        let legacy = SavedImage {
+            mac_requirements: None,
+            name: "legacy".into(),
+            ..host.own_image("original").unwrap()
+        };
+        mac_storage::save_image(&host.store, &source, &legacy).unwrap();
+        let error = create("legacy", "old-copy", 2, 4 << 30).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Image);
+        assert!(error.message.contains("--ipsw"));
+        assert!(!host.store.directory("old-copy").exists());
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn mac_snapshots_restore_the_disk_and_its_firmware_without_changing_identity() {
+        let host = host("mac-snapshots");
+        let directory = host.store.directory("m");
+        Config::update(&directory, |config| {
+            config.version = store::MAC_CONFIG_VERSION;
+            config.os = GuestOs::Macos;
+            config.image = "macos".into();
+            config.cpus = 4;
+            config.memory = 8 << 30;
+            config.disk.format = DiskFormat::Raw;
+            config.disk.file = "disk.raw".into();
+            config.disk.size = 3;
+            Ok(())
+        })
+        .unwrap();
+        let disk = directory.join("disk.raw");
+        let aux = directory.join("AuxiliaryStorage");
+        let identifier = directory.join("machine-identifier.bin");
+        let pending = directory.join(crate::process::PENDING_ACCOUNT);
+        std::fs::write(&disk, b"one").unwrap();
+        std::fs::write(&identifier, b"identity").unwrap();
+        std::fs::write(&pending, b"{}").unwrap();
+        assert_eq!(
+            host.snapshot("m", "first").unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        std::fs::remove_file(&pending).unwrap();
+        // Missing firmware leaves no published snapshot.
+        assert!(host.snapshot("m", "first").is_err());
+        assert!(host.snapshots("m").unwrap().is_empty());
+        std::fs::write(&aux, b"firmware").unwrap();
+        host.snapshot("m", "first").unwrap();
+        assert_eq!(
+            host.snapshot("m", "first").unwrap_err().code,
+            ErrorCode::AlreadyExists
+        );
+        std::fs::write(&disk, b"two").unwrap();
+        std::fs::write(&aux, b"updated firmware").unwrap();
+        host.revert("m", "first").unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), b"one");
+        assert_eq!(std::fs::read(&aux).unwrap(), b"firmware");
+        assert_eq!(std::fs::read(&identifier).unwrap(), b"identity");
+        assert_eq!(host.snapshots("m").unwrap()[0].name, "first");
+        host.delete_snapshot("m", "first").unwrap();
+        assert_eq!(host.revert("m", "first").unwrap_err().code, ErrorCode::NotFound);
+        std::fs::write(directory.join("hardware-model.bin"), b"model").unwrap();
+        assert_eq!(
+            host.save_image("m", "my-mac", false, &mut |_| {}).unwrap().os,
+            GuestOs::Macos
+        );
+        assert_eq!(
+            host.own_image("my-mac").unwrap().mac_requirements,
+            Some(mac_storage::MacRequirements {
+                cpus: 4,
+                memory: 8 << 30
+            })
+        );
+        assert_eq!(
+            host.export_image("my-mac", &directory.join("copy.tar"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(host.rename_image("my-mac", "desktop").unwrap().id, "desktop");
+        host.delete_image("desktop").unwrap();
+        assert!(!host.images(true).iter().any(|image| image.id == "desktop"));
         std::fs::remove_dir_all(host.store.root()).unwrap();
     }
 

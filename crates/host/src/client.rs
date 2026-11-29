@@ -36,7 +36,7 @@ pub(crate) fn process_file(directory: &Path) -> Option<ProcessFile> {
 
 /// Starts a process for the machine in `directory` and waits until the machine has started. The
 /// process is left to itself: it outlives this program.
-pub(crate) fn start(program: &Path, directory: &Path) -> Result<()> {
+pub(crate) fn start(program: &Path, directory: &Path, gui: bool) -> Result<()> {
     let log_path = directory.join("machine.log");
     let log = std::fs::File::options()
         .create(true)
@@ -47,6 +47,7 @@ pub(crate) fn start(program: &Path, directory: &Path) -> Result<()> {
     command
         .arg(process::ARGUMENT)
         .arg(directory)
+        .args(gui.then_some("--gui"))
         // Not in the folder this program was started in, which it would keep busy.
         .current_dir("/")
         .stdin(Stdio::null())

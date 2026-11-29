@@ -635,6 +635,7 @@ mod tests {
                 arch: crate::images::ARCH.into(),
                 cpus: 1,
                 memory: 1 << 30,
+                os: crate::GuestOs::Linux,
                 disk: crate::store::DiskConfig {
                     file: "disk.layer".into(),
                     format: DiskFormat::Layer,

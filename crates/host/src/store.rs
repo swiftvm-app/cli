@@ -27,9 +27,19 @@ use serde::{Deserialize, Serialize};
 use crate::lock::Lock;
 use crate::{Context, Error, ErrorCode, Result, random_hex};
 
-/// The newest layout of `config.json` that this build reads, and the one it writes.
+/// Linux machine settings, also readable by earlier versions.
 /// 2 brought disks of layers, which a program that reads 1 doesn't know.
 pub(crate) const CONFIG_VERSION: u32 = 2;
+/// Older builds would try to boot these machines with generic EFI firmware.
+pub(crate) const MAC_CONFIG_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+    #[default]
+    Linux,
+    Macos,
+}
 
 /// What a machine is made of: its `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +51,8 @@ pub struct Config {
     pub name: String,
     /// The image that it was created from: of the catalog, or one made from a machine.
     pub image: String,
+    #[serde(default)]
+    pub os: GuestOs,
     /// `arm64` or `x86-64`.
     pub arch: String,
     pub cpus: u32,
@@ -123,7 +135,7 @@ impl Config {
         let unreadable =
             |why: String| Error::new(ErrorCode::Io, format!("{} can't be used: {why}.", path.display()));
         let config: Self = serde_json::from_slice(&text).map_err(|error| unreadable(error.to_string()))?;
-        if config.version > CONFIG_VERSION {
+        if config.version > MAC_CONFIG_VERSION {
             return Err(unreadable("it was written by a newer version".into()));
         }
         Ok(config)

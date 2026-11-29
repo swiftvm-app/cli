@@ -251,5 +251,11 @@ fn the_agent_says_what_the_system_is() {
     let info = ask(&mut stream, &Job::Info).unwrap().unwrap();
     assert_eq!(info.agent, env!("CARGO_PKG_VERSION"));
     assert!(!info.kernel.is_empty() && !info.host_name.is_empty());
+    #[cfg(target_os = "macos")]
+    assert!(
+        info.system
+            .as_deref()
+            .is_some_and(|name| name.starts_with("macOS "))
+    );
     assert_eq!(info.setup, None);
 }

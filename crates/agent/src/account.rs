@@ -68,9 +68,26 @@ fn groups(name: &CStr, gid: libc::gid_t) -> Vec<libc::gid_t> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn groups(_name: &CStr, gid: libc::gid_t) -> Vec<libc::gid_t> {
-    vec![gid]
+// Darwin's initgroups(3) fills a small kernel group list and supplies the user's ID for
+// additional Directory Services memberships. Split those two operations around fork. The
+// lookup may allocate and contact opendirectoryd, so only the kernel operation runs afterward.
+#[cfg(target_os = "macos")]
+fn groups(name: &CStr, gid: libc::gid_t) -> Vec<libc::gid_t> {
+    // NGROUPS_MAX in Darwin's sys/syslimits.h.
+    let mut groups = vec![gid; 16];
+    let mut count = groups.len() as libc::c_int;
+    // Safety: getgrouplist uses signed 32-bit group IDs on Darwin. An output list at capacity
+    // is usable even when the return value says more memberships exist.
+    unsafe { libc::getgrouplist(name.as_ptr(), gid as _, groups.as_mut_ptr().cast(), &mut count) };
+    groups.truncate(count as usize);
+    groups
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    // libSystem's system call used by initgroups(3). setgroups(2) would disable Directory
+    // Services membership resolution for this process.
+    fn __initgroups(count: libc::c_uint, groups: *const libc::gid_t, uid: libc::c_int) -> libc::c_int;
 }
 
 impl Account {
@@ -83,10 +100,11 @@ impl Account {
         Ok(move || {
             // Safety: system calls with a list that lives through them.
             unsafe {
-                if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
-                    || libc::setgid(gid) != 0
-                    || libc::setuid(uid) != 0
-                {
+                #[cfg(target_os = "linux")]
+                let changed = libc::setgroups(groups.len() as _, groups.as_ptr());
+                #[cfg(target_os = "macos")]
+                let changed = __initgroups(groups.len() as _, groups.as_ptr(), uid as _);
+                if changed != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                     return Err(io::Error::last_os_error());
                 }
             }

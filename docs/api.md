@@ -56,6 +56,7 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 |---|---|---|
 | `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading |
 | `downloading-engine` | `received`, `total` | Linux only: cloud-hypervisor and its firmware, the first time |
+| `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
 | `compressing` | `fraction` | A machine's disk is being compressed into an image |
 | `importing` | `fraction` | An exported image is being read |
@@ -77,7 +78,7 @@ Sizes are in bytes and times in seconds since 1970. A field marked optional may 
 ### Machine
 
 ```json
-{"name": "a", "state": "running", "pid": 4242, "id": "8599c623…", "image": "debian-13", "arch": "arm64",
+{"name": "a", "state": "running", "pid": 4242, "id": "8599c623…", "image": "debian-13", "os": "linux", "arch": "arm64",
  "cpus": 2, "memory": 2147483648, "disk_size": 34359738368, "disk_used": 1060864,
  "disk_shared": 471756800, "user": "username", "created": 1795546459, "nested": false,
  "shares": [{"name": "Projects", "path": "/Users/username/Projects", "read_only": false}]}
@@ -89,8 +90,9 @@ Sizes are in bytes and times in seconds since 1970. A field marked optional may 
 | `pid` | Optional. The machine's process, while it runs |
 | `problem` | Optional. Why a `broken` machine can't be read. The fields below `problem` mean nothing for a broken machine |
 | `id` | Made when the machine is created. A later machine with the same name has another |
+| `os` | Guest operating system, `linux` or `macos` |
 | `disk_size` | The disk's size as the guest sees it |
-| `disk_used` | What the machine's own layer takes up on this computer |
+| `disk_used` | Allocated bytes of the machine's writable disk or layer |
 | `disk_shared` | What the layers under it take up. Other machines share them |
 | `nested` | The guest can run virtual machines of its own |
 | `shares` | The folders of this computer that it shares: [Share](#share) |
@@ -119,14 +121,15 @@ Files the guest writes there belong to this computer's user, whichever account i
 | Field | Meaning |
 |---|---|
 | `id` | What `create` takes |
+| `os` | Guest operating system, `linux` or `macos` |
 | `name` | The system, for a catalog image. What it was made from, for the others |
 | `kind` | `catalog`, `saved` (made with `image save`) or `automatic` (made by the first machine with setup scripts) |
-| `cached` | It is on this computer |
+| `cached` | It is on this computer. For the `macos` catalog entry, the cache contains an Apple restore image. Creation checks Apple for the current compatible build |
 | `size`, `user`, `created` | Optional. Only for images made from machines |
 
 ### Snapshot
 
-`{"name": "one", "created": 1795546478, "size": 3555328}`. `size` is what the snapshot holds that the layers under it don't.
+`{"name": "one", "created": 1795546478, "size": 3555328}`. For Linux, `size` counts bytes allocated to the snapshot layer. For macOS, it counts bytes allocated to the disk and firmware copies, including blocks shared through APFS cloning.
 
 ### Guest
 
@@ -147,7 +150,8 @@ What the agent in a running guest reports:
 | `images [--all]` | `{"images": [Image]}` |
 | `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
-| `start <machine>` | `{"machine": Machine}` |
+| `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
+| `start <machine> [--gui]` | `{"machine": Machine}` |
 | `stop <machine>` | `{"machine": Machine}` |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
 | `share <machine> <folder> [--name <name>] [--read-only]` | `{"share": Share}`. Without a name, the share is named after the folder's last part. A running machine gets it at once: the answer comes once the guest has mounted it, or once that has been asked of a guest that is still starting. A machine started by an older build gets it at its next start, and the command fails with `protocol` |

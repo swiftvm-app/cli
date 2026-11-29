@@ -81,6 +81,29 @@ impl Agent {
                     ..Answer::yes()
                 },
             ),
+            Job::Shutdown => {
+                #[cfg(target_os = "macos")]
+                let result = crate::job::child_command("/sbin/shutdown")
+                    .and_then(|mut command| command.args(["-h", "now"]).spawn())
+                    .map(|mut shutdown| {
+                        std::thread::spawn(move || {
+                            let _ = shutdown.wait();
+                        });
+                        Answer::yes()
+                    })
+                    .unwrap_or_else(|error| {
+                        Answer::no(Error::new(
+                            ErrorCode::Guest,
+                            format!("Couldn't start shutdown: {error}."),
+                        ))
+                    });
+                #[cfg(not(target_os = "macos"))]
+                let result = Answer::no(Error::new(
+                    ErrorCode::Unsupported,
+                    "Agent shutdown is available on macOS guests.",
+                ));
+                answer(&mut stream, &result);
+            }
             Job::SetClock { nanoseconds } => answer(
                 &mut stream,
                 &match system::set_clock(nanoseconds) {
