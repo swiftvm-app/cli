@@ -38,6 +38,7 @@ const DISK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Machine(Arc<Inner>);
 
 struct Inner {
+    os: GuestOs,
     #[cfg(target_arch = "aarch64")]
     gui: bool,
     #[cfg(target_arch = "aarch64")]
@@ -261,7 +262,18 @@ fn set_disks(
     }
 }
 
-fn set_guest_devices(configuration: &VZVirtualMachineConfiguration, shares: &[Share]) {
+/// What the guest's folder-sharing device is tagged: for a Linux guest the tag that its agent
+/// mounts, and for a macOS guest the one that macOS mounts by itself, at
+/// `/Volumes/My Shared Files`, without the agent.
+fn shares_tag(os: GuestOs) -> Retained<NSString> {
+    match os {
+        // Safety: a class property with no arguments.
+        GuestOs::Macos => unsafe { VZVirtioFileSystemDeviceConfiguration::macOSGuestAutomountTag() },
+        _ => NSString::from_str(SHARES_TAG),
+    }
+}
+
+fn set_guest_devices(configuration: &VZVirtualMachineConfiguration, os: GuestOs, shares: &[Share]) {
     // Safety: configuration and shares are valid throughout these calls.
     unsafe {
         // What the host reaches programs in the guest through, with no network between them.
@@ -273,7 +285,7 @@ fn set_guest_devices(configuration: &VZVirtualMachineConfiguration, shares: &[Sh
         // runs: devices can't be added then.
         let sharing = VZVirtioFileSystemDeviceConfiguration::initWithTag(
             VZVirtioFileSystemDeviceConfiguration::alloc(),
-            &NSString::from_str(SHARES_TAG),
+            &shares_tag(os),
         );
         sharing.setShare(Some(&directory_share(shares)));
         configuration
@@ -338,7 +350,7 @@ fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> 
         configuration.setEntropyDevices(&NSArray::from_retained_slice(&[Retained::into_super(
             VZVirtioEntropyDeviceConfiguration::new(),
         )]));
-        set_guest_devices(&configuration, &spec.shares);
+        set_guest_devices(&configuration, GuestOs::Linux, &spec.shares);
 
         configuration.validateWithError().map_err(said)?;
         Ok(configuration)
@@ -347,6 +359,7 @@ fn configuration(spec: Spec) -> Result<Retained<VZVirtualMachineConfiguration>> 
 
 impl Machine {
     pub fn new(spec: Spec, stopped: Stopped) -> Result<Self> {
+        let os = spec.os;
         #[cfg(target_arch = "aarch64")]
         let (gui, provisioning) = (spec.gui, spec.provisioning.clone());
         let configuration = match spec.os {
@@ -385,13 +398,14 @@ impl Machine {
                     }
                 }
                 set_disks(&configuration, &spec.disk, spec.seed.as_deref())?;
-                set_guest_devices(&configuration, &spec.shares);
+                set_guest_devices(&configuration, GuestOs::Macos, &spec.shares);
                 // Safety: the assembled configuration has not been used to create a machine yet.
                 unsafe { configuration.validateWithError() }.map_err(said)?;
                 configuration
             }
             #[cfg(not(target_arch = "aarch64"))]
             GuestOs::Macos => return Err(super::unsupported_mac()),
+            GuestOs::Windows => return Err(failed("Windows machines run on QEMU.")),
         };
         let queue = DispatchQueue::new("machine", DispatchQueueAttr::SERIAL);
         let delegate: Retained<Delegate> = {
@@ -404,6 +418,7 @@ impl Machine {
             VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &configuration, &queue)
         };
         let inner = Arc::new(Inner {
+            os,
             #[cfg(target_arch = "aarch64")]
             gui,
             #[cfg(target_arch = "aarch64")]
@@ -513,6 +528,11 @@ impl Engine for Machine {
             }
             _ = done.send(Ok(()));
         })?
+    }
+
+    fn mounts(&self, shares: &[Share], changed: bool) -> Option<Vec<proto::agent::Mount>> {
+        // macOS mounts the device by itself, by its tag.
+        (self.0.os != GuestOs::Macos).then(|| super::mounts(shares, changed))
     }
 
     fn connect(&self, port: u32) -> Result<OwnedFd> {

@@ -1,25 +1,47 @@
-//! The guest's agent. It runs in the guest as root, started by systemd or launchd, and does there what the
-//! host asks for over the machine's socket device: runs commands, copies files, connects to
+//! The guest's agent. It runs in the guest as root, started by systemd or launchd, or as SYSTEM,
+//! started by Windows' task scheduler, and does there what the host asks for over the machine's
+//! socket device, or a Windows guest's serial port: runs commands, copies files, connects to
 //! ports, and says how the guest is doing.
 //!
 //! ```text
-//! agent                 listen on the socket device, as the guest's service does
-//! agent listen <path>   listen on a Unix socket instead, to try the agent outside a guest
+//! agent                 listen on the socket device, or the serial port, as the guest's service does
+//! agent listen <path>   listen on a Unix socket instead, to try the agent outside a guest (Unix)
 //! agent pack <path>     write what is at <path> to the standard output, for `cp`
 //! agent unpack <path>   put what the standard input holds at <path>, for `cp`
 //! agent identity        renew the machine ID of a machine made from an image, early in its start
 //! ```
 
+#[cfg(unix)]
 mod account;
+// Built for its tests elsewhere too: what it writes is plain text.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "windows/arguments.rs"]
+mod arguments;
+mod frames;
+#[cfg(unix)]
 mod freeze;
+#[cfg(unix)]
 mod identity;
+#[cfg_attr(windows, path = "windows/job.rs")]
 mod job;
+#[cfg(unix)]
 mod mount;
 mod serve;
+#[cfg_attr(windows, path = "windows/system.rs")]
 mod system;
+#[cfg(unix)]
 mod vsock;
+#[cfg(windows)]
+mod windows;
+// Built for its tests elsewhere too: what it maps is plain text.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "windows/shares.rs"]
+mod shares;
 
 use std::io::{BufWriter, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,11 +49,22 @@ use std::sync::Arc;
 
 use serve::Agent;
 
+/// A connection from the host. A Windows guest's agent gets each over loopback TCP, from the
+/// serial port's channels ([`windows`]).
+#[cfg(unix)]
+pub type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Stream = std::net::TcpStream;
+
 fn main() -> ExitCode {
     let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mode = arguments.first().and_then(|mode| mode.to_str());
     match (mode, arguments.get(1).map(Path::new)) {
+        #[cfg(unix)]
         (None, _) => serve_socket_device(),
+        #[cfg(windows)]
+        (None, _) => windows::serve(Arc::new(Agent::new())),
+        #[cfg(unix)]
         (Some("listen"), Some(path)) if arguments.len() == 2 => listen(path),
         (Some("pack"), Some(path)) if arguments.len() == 2 => {
             let mut output = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
@@ -40,6 +73,7 @@ fn main() -> ExitCode {
                 path,
             )
         }
+        #[cfg(unix)]
         (Some("identity"), None) => match identity::renew(Path::new("/")) {
             Ok(outcome) => {
                 eprintln!("{outcome:?}");
@@ -79,6 +113,7 @@ fn finish(result: std::io::Result<()>, path: &Path) -> ExitCode {
 }
 
 /// Serves connections on a Unix socket at `path`, from whoever can open it.
+#[cfg(unix)]
 fn listen(path: &Path) -> ExitCode {
     _ = std::fs::remove_file(path);
     let listener = match UnixListener::bind(path) {
@@ -96,6 +131,7 @@ fn listen(path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(unix)]
 fn serve_socket_device() -> ExitCode {
     use std::time::Duration;
 

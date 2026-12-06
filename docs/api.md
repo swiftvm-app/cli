@@ -12,7 +12,7 @@ svm <command> [arguments] --json
 |---|---|
 | Standard output | One JSON document on one line: the result, or an error. `watch` and `forward` are the exceptions below |
 | Standard error | Progress, one JSON object per line, from the commands that report it. Nothing else, except from `console` and `ssh`, which connect a terminal |
-| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. `exec` ends as a shell would: the command's status, 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
+| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. `exec` ends as a shell would: the command's status (1 for a Windows status that is a non-zero multiple of 256), 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
 
 `--json` can go anywhere before `--`. What follows `--` belongs to the guest command.
 
@@ -54,8 +54,8 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 
 | `progress` | Fields | Step |
 |---|---|---|
-| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading |
-| `downloading-engine` | `received`, `total` | Linux only: cloud-hypervisor and its firmware, the first time |
+| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading. `create windows` reports the virtio-win drivers and then OpenSSH, the first time, each counting from 0 |
+| `downloading-engine` | `received`, `total` | The engine and its firmware, the first time: cloud-hypervisor on Linux, and QEMU for Windows guests on either system |
 | `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
 | `compressing` | `fraction` | A machine's disk is being compressed into an image |
@@ -90,7 +90,7 @@ Sizes are in bytes and times in seconds since 1970. A field marked optional may 
 | `pid` | Optional. The machine's process, while it runs |
 | `problem` | Optional. Why a `broken` machine can't be read. The fields below `problem` mean nothing for a broken machine |
 | `id` | Made when the machine is created. A later machine with the same name has another |
-| `os` | Guest operating system, `linux` or `macos` |
+| `os` | Guest operating system: `linux`, `macos` or `windows` |
 | `disk_size` | The disk's size as the guest sees it |
 | `disk_used` | Allocated bytes of the machine's writable disk or layer |
 | `disk_shared` | What the layers under it take up. Other machines share them |
@@ -99,7 +99,13 @@ Sizes are in bytes and times in seconds since 1970. A field marked optional may 
 
 ### Share
 
-A folder of this computer that a Linux guest reads and writes in place at `/mnt/shared/<name>`.
+A folder of this computer that the guest reads and writes in place:
+
+| Guest | Where it is |
+|---|---|
+| Linux | `/mnt/shared/<name>`, which the agent mounts |
+| macOS 13 or later | `/Volumes/My Shared Files/<name>`, which macOS mounts by itself |
+| Windows | `Z:\<name>`, a drive that the agent maps for every account. `svm` serves the folders over WebDAV on this computer's loopback address, which the guest reaches at `10.0.2.2`, under a path of the machine's own that only its agent is told |
 
 ```json
 {"name": "Projects", "path": "/Users/username/Projects", "read_only": false}
@@ -107,21 +113,23 @@ A folder of this computer that a Linux guest reads and writes in place at `/mnt/
 
 | Field | Meaning |
 |---|---|
-| `name` | Its folder in the guest's `/mnt/shared`. Up to 36 letters, digits, `.`, `_` and `-`, not starting with `.` |
+| `name` | Its folder in the guest. Up to 36 letters, digits, `.`, `_` and `-`, not starting with `.` |
 | `path` | The folder on this computer, as a full path |
 | `read_only` | The guest can't change what is in it |
 | `problem` | Optional. The folder isn't there, so the guest doesn't get it |
 
 What either side writes, the other reads at once. A file deleted or renamed on this computer may still be found in the guest for a second, which is how long the guest keeps what it has looked up.
 
-Files the guest writes there belong to this computer's user, whichever account in the guest writes them. A machine created since shares existed gives its account this user's ID, so in the guest they belong to its account too.
+Files the guest writes there belong to this computer's user, whichever account in the guest writes them. A Linux machine created since shares existed gives its account this user's ID, so in the guest they belong to its account too.
+
+Windows sees changes made on this computer when it next looks, which may take a few seconds, and doesn't follow links that point out of the folder. Files over 4 GB can't be copied through the drive.
 
 ### Image
 
 | Field | Meaning |
 |---|---|
 | `id` | What `create` takes |
-| `os` | Guest operating system, `linux` or `macos` |
+| `os` | Guest operating system: `linux`, `macos` or `windows` |
 | `name` | The system, for a catalog image. What it was made from, for the others |
 | `kind` | `catalog`, `saved` (made with `image save`) or `automatic` (made by the first machine with setup scripts) |
 | `cached` | It is on this computer. For the `macos` catalog entry, the cache contains an Apple restore image. Creation checks Apple for the current compatible build |
@@ -151,6 +159,7 @@ What the agent in a running guest reports:
 | `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
+| `create windows --iso <file> [--edition <name>]` | `{"machine": Machine}`. Reports progress while QEMU, the virtio-win drivers and OpenSSH download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
 | `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
 | `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
@@ -160,7 +169,7 @@ What the agent in a running guest reports:
 | `wait <machine>` | `{"guest": Guest}`. Reports progress |
 | `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream |
 | `cp <from> <to>` | `{"copied": {"from": "...", "to": "..."}}` |
-| `snapshot <machine> <name>` | `{"snapshot": Snapshot}` |
+| `snapshot <machine> <name>` | `{"snapshot": Snapshot}`. `invalid-argument` while Windows is still being installed |
 | `snapshots <machine>` | `{"snapshots": [Snapshot]}` |
 | `revert <machine> <name>` | `{"machine": Machine, "reverted": "<name>"}` |
 | `delete-snapshot <machine> <name>` | `{"machine": Machine, "deleted": "<name>"}` |
@@ -201,7 +210,8 @@ Replace your list with each line. Changes to `disk_used` and `disk_shared` alone
 | Variable | Default on macOS | Default on Linux | Holds |
 |---|---|---|---|
 | `SVM_HOME` | `~/Library/Application Support/svm` | `$XDG_DATA_HOME/svm` or `~/.local/share/svm` | Machines, images and layers |
-| `SVM_CACHE` | `~/Library/Caches/svm` | `$XDG_CACHE_HOME/svm` or `~/.cache/svm` | Downloaded images, and the engine on Linux |
+| `SVM_CACHE` | `~/Library/Caches/svm` | `$XDG_CACHE_HOME/svm` or `~/.cache/svm` | Downloaded images and drivers, and the engines that `svm` downloads |
+| `SVM_QEMU` | unset | unset | A `qemu-system-aarch64` or `qemu-system-x86_64` program for Windows guests, instead of the one that `svm` downloads. Its EDK2 firmware is next to it or in `../share/qemu` |
 | `SVM_RUNTIME` | `/tmp/svm-<uid>` | `$XDG_RUNTIME_DIR/svm` or `/tmp/svm-<uid>` | Sockets whose path is too long for their machine's folder, and screenshots taken without a path |
 
 Every program that uses the same folders sees the same machines. Several may run at once. A program with folders of its own sees none of another's machines, and shares no file with it.
@@ -215,6 +225,7 @@ A chosen `SVM_RUNTIME` is made, for this user alone, if it isn't there. Keep its
 - Each running machine is a process of the same program. Machine processes outlive the app. Replace the program by writing a new file and renaming it over the old one, never by writing into it: running machines keep the file they started from.
 - On macOS the program needs the `com.apple.security.virtualization` entitlement. Re-signing it, for example with a Developer ID, has to keep that entitlement.
 - On Linux, put `passt` next to the program, or rely on the system's. Its version must support `--vhost-user`. Shared folders need `virtiofsd` the same way: next to the program, or the system's.
+- For Windows guests without a download on first use, put QEMU next to the program: `qemu-system-aarch64` with `edk2-aarch64-code.fd` and `edk2-arm-vars.fd` on Apple silicon, or `qemu-system-x86_64` with `edk2-x86_64-code.fd` and `edk2-i386-vars.fd`. On a Mac, sign QEMU with the `com.apple.security.hypervisor` entitlement. `scripts/build-qemu.sh` builds all of them.
 
 ## Changes to this API
 

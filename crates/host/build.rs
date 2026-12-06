@@ -1,8 +1,11 @@
-//! Builds the Linux guest agent for the host processor, and the Darwin agent on Apple silicon
-//! Mac hosts. The binaries go into OUT_DIR for the host library to embed.
+//! Builds the Linux guest agent for the host processor, the Darwin agent on Apple silicon
+//! Mac hosts, and the Windows agent. The binaries go into OUT_DIR for the host library to embed.
 //!
 //! The static Linux binary is linked with the linker that comes with Rust, so that no C toolchain for Linux is needed.
-//! `CARGO_TARGET_<TARGET>_LINKER` names another one.
+//! The Windows one is linked with zig (scripts/zig-windows-cc), which has Windows' C runtime. Without
+//! zig, or the Rust target, the library has no Windows agent and can't create Windows machines,
+//! unless REQUIRE_WINDOWS_AGENT is set, as releases set it, which makes that an error.
+//! `CARGO_TARGET_<TARGET>_LINKER` names another linker.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +29,13 @@ fn main() {
 
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo gives a folder"));
     build_agent(&root, &target_directory, &target, &out.join("agent"), built, true);
+    build_windows_agent(
+        &root,
+        &target_directory,
+        &arch,
+        &out.join("agent-windows.exe"),
+        built,
+    );
     if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
         build_agent(
             &root,
@@ -38,16 +48,64 @@ fn main() {
     }
 }
 
-fn build_agent(
-    root: &Path,
-    target_directory: &Path,
-    target: &str,
-    destination: &Path,
-    built: u64,
-    musl: bool,
-) {
+/// The Windows agent for this processor, or an empty file if it can't be built here.
+fn build_windows_agent(root: &Path, target_directory: &Path, arch: &str, destination: &Path, built: u64) {
+    println!("cargo::rerun-if-env-changed=REQUIRE_WINDOWS_AGENT");
+    let required = std::env::var_os("REQUIRE_WINDOWS_AGENT").is_some_and(|value| !value.is_empty());
+    let (target, zig_target) = match arch {
+        "aarch64" => ("aarch64-pc-windows-gnullvm", "aarch64-windows-gnu"),
+        "x86_64" => ("x86_64-pc-windows-gnullvm", "x86_64-windows-gnu"),
+        _ => {
+            std::fs::write(destination, []).expect("OUT_DIR can be written");
+            return;
+        }
+    };
     let linker = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
     println!("cargo::rerun-if-env-changed={linker}");
+    let zig = Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !zig && std::env::var_os(&linker).is_none() {
+        if required {
+            panic!("Couldn't build the Windows guest's agent: zig isn't installed, which links it.");
+        }
+        println!("cargo::warning=zig isn't installed: this build can't create Windows machines.");
+        // Tried again once zig may be on the PATH.
+        println!("cargo::rerun-if-env-changed=PATH");
+        std::fs::write(destination, []).expect("OUT_DIR can be written");
+        return;
+    }
+    let mut command = agent_command(root, target_directory, target, built);
+    if std::env::var_os(&linker).is_none() {
+        command
+            .env(&linker, root.join("scripts/zig-windows-cc"))
+            .env("ZIG_TARGET", zig_target);
+    }
+    if !required {
+        // Said once, below, rather than as cargo's error.
+        command.stderr(std::process::Stdio::null());
+    }
+    let status = command.status().expect("cargo can be started");
+    if !status.success() {
+        if required {
+            panic!(
+                "Couldn't build the Windows guest's agent for {target}. If the target is missing: rustup target add {target}"
+            );
+        }
+        println!(
+            "cargo::warning=The Windows guest's agent wasn't built (rustup target add {target}?): this build can't create Windows machines."
+        );
+        println!("cargo::rerun-if-env-changed=PATH");
+        std::fs::write(destination, []).expect("OUT_DIR can be written");
+        return;
+    }
+    let built: PathBuf = target_directory.join(target).join("release/agent.exe");
+    std::fs::copy(built, destination).expect("the agent was built");
+}
+
+/// Cargo, set to build the agent for `target`.
+fn agent_command(root: &Path, target_directory: &Path, target: &str, built: u64) -> Command {
     let mut command = Command::new(std::env::var_os("CARGO").expect("cargo says where it is"));
     command
         .current_dir(root)
@@ -67,6 +125,20 @@ fn build_agent(
         command.env_remove(variable);
     }
     command.env("AGENT_BUILT", built.to_string());
+    command
+}
+
+fn build_agent(
+    root: &Path,
+    target_directory: &Path,
+    target: &str,
+    destination: &Path,
+    built: u64,
+    musl: bool,
+) {
+    let linker = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
+    println!("cargo::rerun-if-env-changed={linker}");
+    let mut command = agent_command(root, target_directory, target, built);
     if musl && std::env::var_os(&linker).is_none() {
         command.env(&linker, "rust-lld");
     }

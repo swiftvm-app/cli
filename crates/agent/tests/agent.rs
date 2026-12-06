@@ -1,4 +1,5 @@
 //! The agent as the host sees it, listening on a Unix socket instead of the socket device.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

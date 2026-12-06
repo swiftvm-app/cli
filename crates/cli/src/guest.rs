@@ -29,10 +29,12 @@ impl<W: Write> Write for Unbuffered<W> {
     }
 }
 
-/// The exit status that tells how a command in the guest ended, as a shell tells it.
+/// The exit status that tells how a command in the guest ended, as a shell tells it. A failure
+/// whose status has nothing in its low byte, as a Windows error code may not, is still one.
 fn exit_status(ended: &Ended) -> u8 {
     match (ended.status, ended.signal) {
         _ if ended.timed_out => 124,
+        (Some(status), _) if status != 0 && status as u8 == 0 => 1,
         (Some(status), _) => status as u8,
         (None, Some(signal)) => 128 + signal as u8,
         (None, None) => 1,
@@ -99,7 +101,7 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 for (index, share) in machine.shares.iter().enumerate() {
                     rows.push((
                         if index == 0 { "Shared" } else { "" },
-                        plain(&crate::share_line(share)),
+                        plain(&crate::share_line(machine.os, share)),
                     ));
                 }
                 println!("{}\n{}", ui.paint(Tone::Heading, "Machine"), ui.pairs(&rows));
@@ -377,6 +379,51 @@ fn quoted(text: &str) -> String {
 /// Adds the key to the account's authorized keys, unless it is there.
 const AUTHORIZE: &str = r#"umask 077; mkdir -p "$HOME/.ssh" && touch "$HOME/.ssh/authorized_keys" && { grep -qxF "$1" "$HOME/.ssh/authorized_keys" || printf '%s\n' "$1" >> "$HOME/.ssh/authorized_keys"; }"#;
 
+/// Adds the key in `$key` to those of Windows' administrators, unless it is there. Windows'
+/// OpenSSH reads an administrator's keys there, and not from the account's own folder.
+const AUTHORIZE_WINDOWS: &str = r#"$file = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+$keys = @(if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file })
+if ($keys -notcontains $key) { Add-Content -LiteralPath $file -Value $key -Encoding ascii }"#;
+
+/// `script` as PowerShell's -EncodedCommand takes it: UTF-16 in Base64, which no quoting of
+/// Windows' command line can change.
+fn encoded_powershell(script: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = u32::from(chunk[0]) << 16
+            | u32::from(chunk.get(1).copied().unwrap_or(0)) << 8
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                encoded.push(DIGITS[(group >> (18 - 6 * index) & 63) as usize] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+/// The command that lets `key` sign in to the guest's account.
+fn authorize(os: host::GuestOs, key: &str) -> Vec<String> {
+    if os == host::GuestOs::Windows {
+        let script = format!("$key = '{}'\n{AUTHORIZE_WINDOWS}", key.replace('\'', "''"));
+        return [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([encoded_powershell(&script)])
+        .collect();
+    }
+    ["sh", "-c", AUTHORIZE, "sh", key].map(String::from).to_vec()
+}
+
 /// The key that this computer signs in to guests with, made the first time it is needed.
 fn ssh_key(store: &Path) -> Result<PathBuf> {
     let folder = store.join("ssh");
@@ -422,9 +469,7 @@ fn ssh(host: &Host, name: &str, extra: &[String]) -> Result<Done> {
     let public = std::fs::read_to_string(key.with_extension("pub"))
         .map_err(|error| Error::new(ErrorCode::Io, format!("Couldn't read the key: {error}.")))?;
     let options = ExecOptions {
-        arguments: ["sh", "-c", AUTHORIZE, "sh", public.trim()]
-            .map(String::from)
-            .to_vec(),
+        arguments: authorize(machine.os, public.trim()),
         ..ExecOptions::default()
     };
     let mut errors = Vec::new();
@@ -468,4 +513,42 @@ fn ssh(host: &Host, name: &str, extra: &[String]) -> Result<Done> {
         .args(extra)
         .exec();
     Err(Error::new(ErrorCode::Io, format!("Couldn't start ssh: {error}.")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_commands_are_encoded_as_it_reads_them() {
+        // "ab" in UTF-16LE is 61 00 62 00.
+        assert_eq!(encoded_powershell("ab"), "YQBiAA==");
+        assert_eq!(encoded_powershell("abc"), "YQBiAGMA");
+        let command = authorize(host::GuestOs::Windows, "ssh-ed25519 AAAA it's");
+        assert_eq!(command[0], "powershell.exe");
+        assert_eq!(command.len(), 5);
+        let linux = authorize(host::GuestOs::Linux, "ssh-ed25519 AAAA");
+        assert_eq!(linux[..2], ["sh", "-c"]);
+    }
+
+    #[test]
+    fn a_failure_keeps_failing_in_one_byte() {
+        let status = |status: Option<i32>, signal: Option<i32>, timed_out: bool| {
+            exit_status(&Ended {
+                status,
+                signal,
+                timed_out,
+                error: None,
+            })
+        };
+        assert_eq!(status(Some(0), None, false), 0);
+        assert_eq!(status(Some(3), None, false), 3);
+        assert_eq!(status(Some(259), None, false), 3);
+        // NTSTATUS and HRESULT codes, whose low byte may be 0.
+        assert_eq!(status(Some(256), None, false), 1);
+        assert_eq!(status(Some(0xC0000100_u32 as i32), None, false), 1);
+        assert_eq!(status(None, Some(9), false), 137);
+        assert_eq!(status(Some(0), None, true), 124);
+        assert_eq!(status(None, None, false), 1);
+    }
 }

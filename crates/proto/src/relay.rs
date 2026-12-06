@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 /// One end of a connection that bytes are relayed to and from.
@@ -10,6 +11,7 @@ pub trait Connection: Read + Write + Send + Sized + 'static {
     fn shut(&self, how: Shutdown);
 }
 
+#[cfg(unix)]
 impl Connection for UnixStream {
     fn duplicate(&self) -> io::Result<Self> {
         self.try_clone()
@@ -63,7 +65,7 @@ fn pass(mut from: impl Connection, mut to: impl Connection) {
     to.shut(Shutdown::Both);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

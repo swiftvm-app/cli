@@ -15,7 +15,9 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use host::{CreateOptions, Error, ErrorCode, Host, Machine, MachineState, NAME, Progress, Result, ShareInfo};
+use host::{
+    CreateOptions, Error, ErrorCode, GuestOs, Host, Machine, MachineState, NAME, Progress, Result, ShareInfo,
+};
 use serde_json::json;
 use ui::{Tone, Ui};
 
@@ -299,9 +301,13 @@ impl Meter {
     }
 }
 
-/// A share as people read it: where the guest sees which folder.
-fn share_line(share: &ShareInfo) -> String {
-    let mut line = format!("{} is {}", host::shared_path(&share.name), share.path.display());
+/// A share as people read it: where a guest of `os` sees which folder.
+fn share_line(os: GuestOs, share: &ShareInfo) -> String {
+    let mut line = format!(
+        "{} is {}",
+        host::shared_path(os, &share.name),
+        share.path.display()
+    );
     if share.read_only {
         line.push_str(", read-only");
     }
@@ -358,12 +364,15 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             let arguments = Arguments::parse(
                 words,
                 &[
-                    "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw",
+                    "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw", "iso",
+                    "edition",
                 ],
                 &["nested"],
             )?;
             let options = CreateOptions {
                 ipsw: arguments.value("ipsw").map(Into::into),
+                iso: arguments.value("iso").map(Into::into),
+                edition: arguments.value("edition"),
                 image: arguments.subject("image")?.to_string(),
                 name: arguments.value("name"),
                 cpus: arguments.number("cpus")?,
@@ -386,6 +395,12 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 eprintln!(
                     "Run {NAME} start {} --gui and create the account {} in Setup Assistant.",
                     machine.name, machine.user
+                );
+            }
+            if machine.os == host::GuestOs::Windows && !json {
+                eprintln!(
+                    "Run {NAME} start {name} to install Windows, and {NAME} wait {name} until it is ready: that takes a while.",
+                    name = machine.name
                 );
             }
             Ok(json!({ "machine": machine }))
@@ -449,7 +464,9 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             let [name, folder] = arguments.positional.as_slice() else {
                 return Err(invalid("Say which machine, and which folder to share with it."));
             };
-            let share = Host::open()?.share(
+            let host = Host::open()?;
+            let os = host.machine(name)?.os;
+            let share = host.share(
                 name,
                 folder.as_ref(),
                 arguments.value("name").as_deref(),
@@ -458,7 +475,7 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             say(format!(
                 "{name} shares {} at {}{}.",
                 share.path.display(),
-                host::shared_path(&share.name),
+                host::shared_path(os, &share.name),
                 if share.read_only { ", read-only" } else { "" }
             ));
             Ok(json!({ "share": share }))
@@ -583,5 +600,27 @@ mod tests {
         output.clear();
         meter.draw(&mut output, 43, step, "1 GiB of 1 GiB (100%)", false);
         assert!(std::str::from_utf8(&output).unwrap().starts_with("\r1 GiB"));
+    }
+
+    #[test]
+    fn a_share_is_shown_where_the_guest_sees_it() {
+        let share = ShareInfo {
+            name: "Projects".into(),
+            path: "/home/a/Projects".into(),
+            read_only: true,
+            problem: None,
+        };
+        assert_eq!(
+            share_line(GuestOs::Linux, &share),
+            "/mnt/shared/Projects is /home/a/Projects, read-only"
+        );
+        assert_eq!(
+            share_line(GuestOs::Macos, &share),
+            "/Volumes/My Shared Files/Projects is /home/a/Projects, read-only"
+        );
+        assert_eq!(
+            share_line(GuestOs::Windows, &share),
+            "Z:\\Projects is /home/a/Projects, read-only"
+        );
     }
 }

@@ -171,13 +171,21 @@ pub(crate) fn native_display() -> Error {
     )
 }
 
+pub(crate) fn no_windows_screen() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "Windows machines have no screen to show yet. Use exec or ssh.",
+    )
+}
+
 impl Host {
     fn linux_desktop(&self, name: &str) -> Result<PathBuf> {
         let directory = self.store().find(name)?;
-        if crate::Config::load(&directory)?.os == crate::GuestOs::Macos {
-            return Err(native_display());
+        match crate::Config::load(&directory)?.os {
+            crate::GuestOs::Macos => Err(native_display()),
+            crate::GuestOs::Windows => Err(no_windows_screen()),
+            crate::GuestOs::Linux => Ok(directory),
         }
-        Ok(directory)
     }
 
     /// A picture of the guest's screen as it is now.

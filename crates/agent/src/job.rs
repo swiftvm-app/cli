@@ -1,7 +1,7 @@
 //! Runs a command for the host: its input, output and errors travel as frames, and its exit
 //! status ends the job.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -9,22 +9,16 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use proto::agent::{Answer, Ended, Exec, Kind, LONGEST_FRAME, read_frame, write_frame};
+use proto::agent::{Answer, Ended, Exec, Kind};
 use proto::{Error, ErrorCode};
 
 use crate::account;
+use crate::frames::{LOOK_UP, OUTPUT_GRACE, Sender, feed, finish, pass_on};
 
 /// Where commands look for programs: what a login gives root on the systems that are run.
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// How long a command that was told to end gets before it is killed.
 const KILL_GRACE: Duration = Duration::from_secs(3);
-/// What a command left running in the background may hold its output open for good. Once the
-/// command has ended, that output gets this long to come to its end.
-const OUTPUT_GRACE: Duration = Duration::from_secs(2);
-/// How often a running command's job looks up to see whether it is called off.
-const LOOK_UP: Duration = Duration::from_millis(100);
-/// How long the host gets to hang up once the job has ended.
-const HANG_UP_GRACE: Duration = Duration::from_secs(5);
 
 /// Starts a child with only its standard streams inherited from the agent.
 pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::io::Result<Command> {
@@ -133,49 +127,6 @@ fn end(group: i32) {
         // Safety: as above.
         unsafe { libc::kill(-group, libc::SIGKILL) };
     });
-}
-
-type Sender = Arc<Mutex<Option<UnixStream>>>;
-
-/// Sends what `from` reads as frames of `kind`, until it ends or the job does.
-fn pass_on(mut from: impl Read, kind: Kind, to: Sender, done: mpsc::Sender<()>) {
-    let mut buffer = vec![0; LONGEST_FRAME];
-    loop {
-        let count = match from.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => count,
-        };
-        let mut to = to.lock().unwrap();
-        let Some(stream) = to.as_mut() else { break };
-        if write_frame(stream, kind, &buffer[..count]).is_err() {
-            *to = None;
-            break;
-        }
-    }
-    _ = done.send(());
-}
-
-/// Passes the host's input frames on to the command, and says on `hung_up` when the host hangs
-/// up, which calls the job off.
-fn feed(mut from: UnixStream, mut to: Option<impl Write>, hung_up: mpsc::Sender<()>) {
-    loop {
-        match read_frame(&mut from) {
-            Ok(Some((Kind::Input, bytes))) if bytes.is_empty() => to = None,
-            Ok(Some((Kind::Input, bytes))) => {
-                // A command that has stopped reading takes no more.
-                if let Some(input) = &mut to
-                    && input.write_all(&bytes).is_err()
-                {
-                    to = None;
-                }
-            }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
-                _ = hung_up.send(());
-                return;
-            }
-        }
-    }
 }
 
 /// Runs `exec` for the host on `stream`, from the answer to the end of the job.
@@ -309,15 +260,6 @@ fn watch(
         },
     };
     Some((ended, hung_up))
-}
-
-/// Sends the frame that ends the job, and waits for the host to hang up: one that hangs up from
-/// this end while input is still arriving could lose that frame.
-fn finish(stream: &mut UnixStream, ended: &Ended, hung_up: &mpsc::Receiver<()>) {
-    let end = serde_json::to_vec(ended).expect("plain data");
-    if write_frame(stream, Kind::End, &end).is_ok() {
-        _ = hung_up.recv_timeout(HANG_UP_GRACE);
-    }
 }
 
 /// Runs this agent's own program with `arguments`, as `exec` would run a command.

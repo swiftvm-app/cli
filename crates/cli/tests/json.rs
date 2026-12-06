@@ -194,6 +194,7 @@ fn folders_are_shared_and_unshared() {
         automatic: None,
         nested: false,
         shares: Vec::new(),
+        install: None,
     }
     .save(&machine)
     .unwrap();
@@ -284,6 +285,51 @@ fn mac_restore_options_are_routed_to_the_right_guest() {
     if machines.exists() {
         assert_eq!(std::fs::read_dir(machines).unwrap().count(), 0);
     }
+    std::fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
+fn windows_options_are_routed_and_checked_before_any_download() {
+    let (failed, result) = run(
+        "linux-iso",
+        &["create", "debian-13", "--iso", "unused.iso", "--json"],
+    );
+    assert_eq!(failed.status.code(), Some(2));
+    assert_eq!(result["error"]["code"], "invalid-argument");
+
+    let store = folder("windows-checks");
+    let (_, images) = run("windows-images", &["images", "--json"]);
+    let supported = images["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|image| image["id"] == "windows");
+    let code = |words: &[&str]| -> Value {
+        let output = command(&store, words).output().unwrap();
+        assert!(!output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["code"].clone()
+    };
+    let expected = if supported {
+        "invalid-argument"
+    } else {
+        "unsupported"
+    };
+    assert_eq!(code(&["create", "windows", "--json"]), expected);
+    // Not a disc that a computer starts from.
+    let iso = store.join("blank.iso");
+    std::fs::write(&iso, vec![0; 64 * 1024]).unwrap();
+    let iso = iso.to_str().unwrap();
+    assert_eq!(code(&["create", "windows", "--iso", iso, "--json"]), expected);
+    assert_eq!(
+        code(&["create", "windows", "--iso", iso, "--script", "docker", "--json"]),
+        expected
+    );
+    // Nothing was made, and nothing was downloaded.
+    let machines = store.join("home/machines");
+    if machines.exists() {
+        assert_eq!(std::fs::read_dir(machines).unwrap().count(), 0);
+    }
+    assert!(!store.join("cache/windows").exists() && !store.join("cache/engine").exists());
     std::fs::remove_dir_all(store).unwrap();
 }
 

@@ -648,6 +648,7 @@ mod tests {
                 automatic: None,
                 nested: false,
                 shares: Vec::new(),
+                install: None,
             }
             .save(&self.machine)
             .unwrap();

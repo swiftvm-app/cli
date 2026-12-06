@@ -30,9 +30,10 @@ impl Host {
     ) -> Result<Machine> {
         check_host()?;
         let invalid = |message: &str| Error::new(ErrorCode::InvalidArgument, message);
-        if options.nested || !options.scripts.is_empty() || !options.shares.is_empty() {
-            return Err(invalid("--nested, --script and --share require a Linux guest."));
+        if options.nested || !options.scripts.is_empty() {
+            return Err(invalid("--nested and --script require a Linux guest."));
         }
+        let shares = super::create_shares(&options)?;
         if saved.is_some() && options.password.is_some() {
             return Err(invalid(
                 "A saved Mac keeps its account. Use --password with a fresh installation.",
@@ -174,7 +175,8 @@ impl Host {
             snapshots: Vec::new(),
             automatic: None,
             nested: false,
-            shares: Vec::new(),
+            shares,
+            install: None,
         };
         self.publish_machine(&mut staged, config, options.name.as_deref(), |_, _| Ok(()))
     }

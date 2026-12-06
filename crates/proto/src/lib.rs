@@ -6,6 +6,7 @@ pub mod agent;
 mod control;
 pub mod copy;
 mod error;
+pub mod mux;
 pub mod relay;
 
 pub use control::{

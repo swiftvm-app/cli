@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Without zig or the Windows target, a build only warns: here that is an error.
+  REQUIRE_WINDOWS_AGENT: 1
 
 jobs:
   check:
@@ -19,13 +21,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Rust, with the target the guest's agent is built for
+      # Links the Windows guest's agent (scripts/zig-windows-cc).
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Rust, with the targets the guest's agents are built for
         run: |
+          arch=$(uname -m | sed 's/arm64/aarch64/')
           rustup update stable
           rustup component add rustfmt clippy
-          rustup target add "$(uname -m | sed 's/arm64/aarch64/')-unknown-linux-musl"
+          rustup target add "$arch-unknown-linux-musl" "$arch-pc-windows-gnullvm"
+          echo "WINDOWS_TARGET=$arch-pc-windows-gnullvm" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: The Windows agent's code, as Windows builds it
+        run: cargo clippy -p agent -p proto --target "$WINDOWS_TARGET" --all-targets -- -D warnings
       - run: cargo test --workspace
 
   machine:
@@ -61,12 +71,16 @@ jobs:
           else
             echo "::warning::This runner has no /dev/kvm: no machine is started."
           fi
+      # Links the Windows guest's agent (scripts/zig-windows-cc).
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
       - name: Tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q musl-tools
           rustup update stable
-          rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.target }} "$(uname -m)-pc-windows-gnullvm"
       # Ubuntu 24.04's passt is too old for vhost-user, so this also checks the bundled one.
       - name: Install, with passt and virtiofsd next to the program
         run: scripts/install.sh "$RUNNER_TEMP/bin"

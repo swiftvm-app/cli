@@ -142,8 +142,11 @@ impl Service {
     /// `timeout`, or at once with `force`.
     fn stop(&self, force: bool, timeout: Duration) -> Result<()> {
         // The agent connection goes through our control socket, which accepts connections
-        // while Running. macOS can show a confirmation in response to a virtual power button.
-        let shutdown = !force && self.os == GuestOs::Macos && guest::shutdown(&self.directory).is_ok();
+        // while Running. macOS can show a confirmation in response to a virtual power button,
+        // and Windows may not take it from a guest whose user is signed in.
+        let shutdown = !force
+            && matches!(self.os, GuestOs::Macos | GuestOs::Windows)
+            && guest::shutdown(&self.directory).is_ok();
         self.shared.set(State::Stopping);
         let asked = shutdown || !force && self.engine.request_stop().is_ok();
         if asked && self.shared.wait_until_stopped(timeout) || self.shared.state() == State::Stopped {
@@ -174,20 +177,29 @@ impl Service {
                 .cloned()
                 .collect();
             if kept.len() < shared.len() {
-                guest::mount(&self.directory, engine::mounts(&kept, false))?;
+                self.mount(&kept, false)?;
             }
             self.engine.share(&wanted)?;
             *shared = wanted;
             self.stale.store(true, Ordering::SeqCst);
         }
         let stale = self.stale.load(Ordering::SeqCst);
-        let mounted = guest::mount(&self.directory, engine::mounts(&shared, stale))?;
+        let mounted = self.mount(&shared, stale)?;
         // A guest that is starting, or restarting, is told once its agent answers.
         self.unmounted.store(!mounted, Ordering::SeqCst);
         if mounted {
             self.stale.store(false, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    /// Has the guest mount `shares`, and no others, if it doesn't by itself. `false` when its agent
+    /// doesn't answer yet.
+    fn mount(&self, shares: &[Share], changed: bool) -> Result<bool> {
+        match self.engine.mounts(shares, changed) {
+            Some(mounts) => guest::mount(&self.directory, mounts),
+            None => Ok(true),
+        }
     }
 
     /// Has the guest mount the shared folders whenever it hasn't been told what they are: after
@@ -197,7 +209,7 @@ impl Service {
             if self.unmounted.load(Ordering::SeqCst) {
                 let shared = self.shares.lock().unwrap();
                 let stale = self.stale.load(Ordering::SeqCst);
-                match guest::mount(&self.directory, engine::mounts(&shared, stale)) {
+                match self.mount(&shared, stale) {
                     Ok(true) => {
                         self.unmounted.store(false, Ordering::SeqCst);
                         self.stale.store(false, Ordering::SeqCst);
@@ -251,6 +263,9 @@ impl Service {
                     if self.os == GuestOs::Macos =>
                 {
                     Response::failed(crate::desktop::native_display())
+                }
+                Request::Screenshot | Request::Input { .. } if self.os == GuestOs::Windows => {
+                    Response::failed(crate::desktop::no_windows_screen())
                 }
                 Request::Console if self.shared.state() == State::Stopped => stopped(),
                 Request::Connect { .. } | Request::Screenshot | Request::Input { .. } | Request::Shares
@@ -313,10 +328,9 @@ impl Service {
     }
 }
 
-/// What serves a disk to the engine: a network block device for Apple's framework, a vhost-user
-/// device for cloud-hypervisor.
+/// What serves a disk to the engine: a network block device for Apple's framework and for QEMU, a
+/// vhost-user device for cloud-hypervisor.
 enum DiskServer {
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Network(disk::nbd::Server),
     #[cfg(target_os = "linux")]
     VhostUser(disk::vhost::Server),
@@ -324,6 +338,10 @@ enum DiskServer {
 
 impl DiskServer {
     fn start(disk: Arc<dyn disk::Disk>, socket: &Path, config: &Config) -> std::io::Result<Self> {
+        // QEMU, which runs Windows machines, takes the disk over NBD everywhere.
+        if config.os == GuestOs::Windows {
+            return Ok(Self::Network(disk::nbd::Server::start(disk, socket)?));
+        }
         #[cfg(target_os = "linux")]
         return Ok(Self::VhostUser(disk::vhost::Server::start(
             disk,
@@ -656,6 +674,7 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         memory: config.memory,
         disk,
         seed: seed.exists().then_some(seed),
+        install: config.install.clone(),
         mac_address: config.mac_address.clone(),
         directory: directory.to_owned(),
         console: guest_end,
@@ -742,9 +761,13 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         std::thread::spawn(move || screen::serve_viewers(directory, viewers));
     }
 
-    if config.os == GuestOs::Linux {
+    if config.os != GuestOs::Macos {
         let service = service.clone();
         std::thread::spawn(move || service.keep_mounted());
+    }
+    if config.os == GuestOs::Windows && config.install.is_some() {
+        let service = service.clone();
+        std::thread::spawn(move || finish_windows_install(&service));
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let installer = password.zip(bootstrap).map(|(password, mut link)| {
@@ -827,6 +850,32 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         })
     } else {
         finish(None)
+    }
+}
+
+/// Waits for the agent of a Windows machine that is installing itself, which answers once the
+/// installation is over, and then has the machine's next start boot without the installation's
+/// discs.
+fn finish_windows_install(service: &Service) {
+    loop {
+        if service.shared.state() == State::Running && guest::info(&service.directory).is_ok() {
+            let done = Config::update(&service.directory, |config| {
+                config.install = None;
+                Ok(())
+            });
+            match done {
+                Ok(_) => {
+                    // The disc of the setup, with the account's password, is needed no more.
+                    _ = std::fs::remove_file(service.directory.join(SEED_FILE));
+                    log("Windows is installed.");
+                }
+                Err(error) => log(&format!("Couldn't note that Windows is installed: {error}")),
+            }
+            return;
+        }
+        if service.shared.wait_until_stopped(Duration::from_secs(5)) {
+            return;
+        }
     }
 }
 

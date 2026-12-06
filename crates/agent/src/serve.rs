@@ -3,8 +3,8 @@
 use std::fs::File;
 use std::io::Write;
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,7 +12,9 @@ use std::time::Duration;
 use proto::agent::{AGENT_PROTOCOL, AgentHello, Answer, Ended, Job, Kind, read_frame, write_frame};
 use proto::{Error, ErrorCode};
 
-use crate::{freeze, job, mount, system};
+use crate::{Stream, job, system};
+#[cfg(unix)]
+use crate::{freeze, mount};
 
 /// How long the host gets to say hello and what it wants.
 const ASKING: Duration = Duration::from_secs(30);
@@ -36,7 +38,7 @@ fn own_program() -> PathBuf {
     }
 }
 
-fn answer(stream: &mut UnixStream, answer: &Answer) {
+fn answer(stream: &mut Stream, answer: &Answer) {
     _ = proto::send(stream, answer);
 }
 
@@ -57,7 +59,7 @@ impl Agent {
     }
 
     /// Serves one connection.
-    pub fn handle(&self, mut stream: UnixStream) {
+    pub fn handle(&self, mut stream: Stream) {
         // Someone who connects and says nothing is let go of.
         _ = stream.set_read_timeout(Some(ASKING));
         if proto::agent::welcome_host(&mut stream, &self.hello()).is_err() {
@@ -97,7 +99,9 @@ impl Agent {
                             format!("Couldn't start shutdown: {error}."),
                         ))
                     });
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                let result = crate::windows::shut_down();
+                #[cfg(target_os = "linux")]
                 let result = Answer::no(Error::new(
                     ErrorCode::Unsupported,
                     "Agent shutdown is available on macOS guests.",
@@ -116,7 +120,9 @@ impl Agent {
             Job::CopyOut { path, user } => job::run_self(stream, &self.program, &["pack", &path], user),
             Job::Tunnel { port } => tunnel(stream, port),
             Job::Update { size } => self.update(stream, size),
+            #[cfg(unix)]
             Job::Freeze { seconds } => freeze::run(stream, seconds),
+            #[cfg(unix)]
             Job::Mount { mounts } => answer(
                 &mut stream,
                 &match mount::run(&mounts) {
@@ -124,24 +130,47 @@ impl Agent {
                     Err(error) => Answer::no(error),
                 },
             ),
+            #[cfg(windows)]
+            Job::Mount { mounts } => answer(
+                &mut stream,
+                &match crate::shares::mount(&mounts) {
+                    Ok(()) => Answer::yes(),
+                    Err(error) => Answer::no(error),
+                },
+            ),
+            #[cfg(windows)]
+            Job::Freeze { .. } => answer(
+                &mut stream,
+                &Answer::no(Error::new(
+                    ErrorCode::Unsupported,
+                    "Windows guests can't freeze their disks.",
+                )),
+            ),
         }
     }
 
     /// Replaces this program with the one that arrives, and ends once the host has hung up. The
     /// system starts the new one. Commands that run are left running, but connections to them
     /// end with this program.
-    fn update(&self, mut stream: UnixStream, size: u64) {
+    fn update(&self, mut stream: Stream, size: u64) {
+        // An empty program is a build that has none for this system, never a replacement.
+        if size == 0 {
+            let error = Error::new(
+                ErrorCode::InvalidArgument,
+                "An empty program can't replace the agent.",
+            );
+            return answer(&mut stream, &Answer::no(error));
+        }
         // A name of its own for each update, so that two at once don't write into one file.
         static UPDATES: AtomicU64 = AtomicU64::new(0);
         let mut name = self.program.clone().into_os_string();
         name.push(format!(".new-{}", UPDATES.fetch_add(1, Ordering::SeqCst)));
         let new = PathBuf::from(name);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o755)
-            .open(&new);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o755);
+        let file = options.open(&new);
         let mut file = match file {
             Ok(file) => file,
             Err(error) => {
@@ -155,7 +184,10 @@ impl Agent {
         answer(&mut stream, &Answer::yes());
         let received = receive_program(&mut stream, &mut file, size)
             .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&new, &self.program));
+            .and_then(|()| {
+                drop(file);
+                replace(&new, &self.program)
+            });
         let ended = match &received {
             Ok(()) => Ended {
                 status: Some(0),
@@ -178,13 +210,33 @@ impl Agent {
             _ = read_frame(&mut stream);
         }
         if received.is_ok() {
+            #[cfg(unix)]
             eprintln!("Replaced by a new build. The system starts it.");
+            #[cfg(windows)]
+            crate::windows::start_replacement(&self.program);
             std::process::exit(0);
         }
     }
 }
 
-fn receive_program(stream: &mut UnixStream, file: &mut File, size: u64) -> std::io::Result<()> {
+/// Puts the program at `new` in the place of the one at `program`, which runs.
+#[cfg(unix)]
+fn replace(new: &std::path::Path, program: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(new, program)
+}
+
+/// Windows doesn't replace a program that runs, but lets it be moved out of the way.
+#[cfg(windows)]
+fn replace(new: &std::path::Path, program: &std::path::Path) -> std::io::Result<()> {
+    let old = crate::windows::replaced(program);
+    _ = std::fs::remove_file(&old);
+    std::fs::rename(program, &old)?;
+    std::fs::rename(new, program).inspect_err(|_| {
+        _ = std::fs::rename(&old, program);
+    })
+}
+
+fn receive_program(stream: &mut Stream, file: &mut File, size: u64) -> std::io::Result<()> {
     let mut received = 0;
     loop {
         match read_frame(stream)? {
@@ -210,7 +262,7 @@ fn receive_program(stream: &mut UnixStream, file: &mut File, size: u64) -> std::
 }
 
 /// Connects to `port` of the guest itself and relays the connection.
-fn tunnel(mut stream: UnixStream, port: u16) {
+fn tunnel(mut stream: Stream, port: u16) {
     let connected = TcpStream::connect(("127.0.0.1", port)).or_else(|_| TcpStream::connect(("::1", port)));
     match connected {
         Ok(connection) => {

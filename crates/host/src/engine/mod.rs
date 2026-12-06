@@ -2,11 +2,14 @@
 //!
 //! On a Mac that is Apple's Virtualization framework, in this process. On Linux it is KVM, through
 //! a cloud-hypervisor process and a passt process that this one starts ([`tools`] finds them).
+//! Windows machines run on QEMU, on both, which this process starts too ([`qemu`]).
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod qemu;
 pub(crate) mod tools;
 
 use std::os::fd::OwnedFd;
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use proto::agent::{Mount, SHARED};
 
-use crate::store::{GuestOs, Share};
+use crate::store::{GuestOs, Install, Share};
 use crate::{Error, ErrorCode, Result};
 
 /// What a machine is made of, for an engine to run.
@@ -37,6 +40,9 @@ pub(crate) struct Spec {
     pub disk: DiskAttachment,
     /// The disc that sets the guest up on its first start.
     pub seed: Option<PathBuf>,
+    /// The discs that a Windows machine installs itself from, until it has.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub install: Option<Install>,
     pub mac_address: String,
     /// The machine's folder, where an engine keeps what it has to remember about the machine.
     pub directory: PathBuf,
@@ -53,7 +59,6 @@ pub(crate) enum DiskAttachment {
     /// A raw image.
     File(PathBuf),
     /// A network block device: `nbd+unix:///disk?socket=<path>`.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Network(String),
     /// The socket of a vhost-user block device.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -91,8 +96,14 @@ pub(crate) trait Engine: Send + Sync {
     fn connect(&self, port: u32) -> Result<OwnedFd>;
 
     /// Shares these folders with the running guest, and no others. The guest mounts them as
-    /// [`mounts`] says.
+    /// [`Engine::mounts`] says.
     fn share(&self, shares: &[Share]) -> Result<()>;
+
+    /// What the guest's agent mounts to see `shares`, after they `changed` or not. `None` when
+    /// the guest mounts them by itself.
+    fn mounts(&self, shares: &[Share], changed: bool) -> Option<Vec<Mount>> {
+        Some(mounts(shares, changed))
+    }
 }
 
 /// A native guest display, serviced by the process main thread.
@@ -183,7 +194,7 @@ pub(crate) fn mounts(shares: &[Share], changed: bool) -> Vec<Mount> {
         .iter()
         .map(|share| Mount {
             tag: share.name.clone(),
-            path: crate::shares::guest_path(&share.name),
+            path: crate::shares::guest_path(GuestOs::Linux, &share.name),
             read_only: share.read_only,
             fresh: false,
         })
@@ -197,15 +208,19 @@ pub(crate) fn share_socket_name(name: &str) -> String {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn new(spec: Spec, stopped: Stopped) -> Result<Box<dyn Engine>> {
+    if spec.os == GuestOs::Windows {
+        return Ok(Box::new(qemu::Machine::new(spec, stopped)?));
+    }
     Ok(Box::new(mac::Machine::new(spec, stopped)?))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new(spec: Spec, stopped: Stopped) -> Result<Box<dyn Engine>> {
-    if spec.os == GuestOs::Macos {
-        return Err(unsupported_mac());
+    match spec.os {
+        GuestOs::Macos => Err(unsupported_mac()),
+        GuestOs::Windows => Ok(Box::new(qemu::Machine::new(spec, stopped)?)),
+        GuestOs::Linux => Ok(Box::new(linux::Machine::new(spec, stopped)?)),
     }
-    Ok(Box::new(linux::Machine::new(spec, stopped)?))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -237,12 +252,24 @@ pub(crate) fn no_nesting() -> Error {
     )
 }
 
-/// Has what the engine needs ready, downloading it into `cache` if it isn't there yet.
+/// Has what the engine of `os` needs ready, downloading it into `cache` if it isn't there yet.
 /// `progress` is told how many bytes have arrived, and of how many if the server said.
-pub(crate) fn prepare(cache: &Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {
+pub(crate) fn prepare(os: GuestOs, cache: &Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {
     // Tests don't download the engine: they start no machines.
-    if cfg!(target_os = "linux") && !cfg!(test) {
-        tools::fetch(cache, progress)?;
+    if cfg!(test) {
+        return Ok(());
     }
-    Ok(())
+    match os {
+        GuestOs::Windows => tools::fetch_qemu(cache, progress).map(drop),
+        GuestOs::Linux if cfg!(target_os = "linux") => tools::fetch(cache, progress),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use qemu::end_machine_left_behind;
+
+/// Whether this computer can run Windows machines, and this build has the agent they need.
+pub(crate) fn windows_supported() -> bool {
+    tools::qemu_supported() && !crate::WINDOWS_AGENT.is_empty()
 }
