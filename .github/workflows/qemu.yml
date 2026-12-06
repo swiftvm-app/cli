@@ -108,7 +108,8 @@ jobs:
       - name: Build
         run: |
           scripts/build-qemu.sh dist
-          file dist/qemu-system-${{ matrix.arch }} | grep -q 'statically linked'
+          # A static program built as position-independent is "static-pie linked" to file.
+          file dist/qemu-system-${{ matrix.arch }} | grep -qE 'statically linked|static-pie linked'
           dist/qemu-system-${{ matrix.arch }} --version
       - name: Package
         run: |
