@@ -837,12 +837,17 @@ mod tests {
             }
         };
         guest_end.write_all(&encode(Kind::Accept, channel, &[])).unwrap();
-        // Nobody reads the channel on the host, so nothing it is sent is credited back.
+        // Nobody reads the channel on the host. What its socket takes is credited back, but no more
+        // than that, which differs between systems: the guest sends until it is cut off.
         let _stream = opened.join().unwrap().unwrap();
-        let chunk = vec![7; LARGEST_PAYLOAD];
-        for _ in 0..WINDOW as usize / LARGEST_PAYLOAD + 1 {
-            guest_end.write_all(&encode(Kind::Data, channel, &chunk)).unwrap();
-        }
+        std::thread::spawn(move || {
+            let frame = encode(Kind::Data, channel, &vec![7; LARGEST_PAYLOAD]);
+            for _ in 0..64 * WINDOW as usize / LARGEST_PAYLOAD {
+                if guest_end.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
         loop {
             let frame = frames.next().unwrap().unwrap();
             if frame.kind == Kind::Reset {
