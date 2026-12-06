@@ -35,7 +35,7 @@ if [ "$(uname)" = Linux ] && [ ! -e /etc/alpine-release ]; then
     docker run --rm -v "$root:/source:ro" -v "$out:/out" -e OWNER="$(id -u):$(id -g)" "$alpine" sh -euc '
         trap "chown -R \"\$OWNER\" /out" EXIT
         apk add --no-cache -q build-base meson ninja-build pkgconf python3 bzip2 perl bash \
-            linux-headers zlib-dev zlib-static curl tar xz >/dev/null
+            linux-headers zlib-dev zlib-static curl tar xz git >/dev/null
         sh /source/scripts/build-qemu.sh /out
     '
     exit 0
