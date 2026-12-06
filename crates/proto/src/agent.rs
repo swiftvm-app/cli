@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -104,6 +106,9 @@ pub struct Mount {
 
 /// The folder of the guest that shared folders are mounted in.
 pub const SHARED: &str = "/mnt/shared";
+/// The drive that a Windows guest maps its shared folders to, one folder each. Its [`Mount`]'s
+/// tag is where the host serves them over WebDAV, `http://<host>:<port>/<secret>/`.
+pub const WINDOWS_SHARED: &str = "Z:";
 
 /// A command to run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +324,7 @@ fn lost(error: io::Error) -> Error {
 }
 
 /// The host's part of the hello. Returns what the agent says about itself.
+#[cfg(unix)]
 pub fn greet_agent(stream: &mut UnixStream, program_version: &str) -> Result<AgentHello, Error> {
     let hello = Hello {
         protocol: AGENT_PROTOCOL,
@@ -338,7 +344,7 @@ pub fn greet_agent(stream: &mut UnixStream, program_version: &str) -> Result<Age
 }
 
 /// The agent's part of the hello.
-pub fn welcome_host(stream: &mut UnixStream, hello: &AgentHello) -> Result<u32, Error> {
+pub fn welcome_host(stream: &mut (impl Read + Write), hello: &AgentHello) -> Result<u32, Error> {
     let theirs: Hello = receive(stream)
         .map_err(lost)?
         .ok_or_else(|| lost(io::ErrorKind::UnexpectedEof.into()))?;
@@ -347,6 +353,7 @@ pub fn welcome_host(stream: &mut UnixStream, hello: &AgentHello) -> Result<u32, 
 }
 
 /// Sends `job` and returns the agent's answer: what it says on a yes, or why it said no.
+#[cfg(unix)]
 pub fn ask(stream: &mut UnixStream, job: &Job) -> Result<Option<GuestInfo>, Error> {
     send(stream, job).map_err(lost)?;
     receive::<Answer>(stream)
@@ -359,6 +366,7 @@ pub fn ask(stream: &mut UnixStream, job: &Job) -> Result<Option<GuestInfo>, Erro
 /// job's input, from a thread of its own; without one, the input is empty.
 ///
 /// A thread that is still reading `input` when the job ends is left to itself.
+#[cfg(unix)]
 pub fn run_job(
     stream: &UnixStream,
     input: Option<Box<dyn Read + Send>>,
@@ -376,6 +384,7 @@ pub fn run_job(
     run_frames(stream, output, errors)
 }
 
+#[cfg(unix)]
 fn written(error: io::Error) -> Error {
     Error::new(
         ErrorCode::Io,
@@ -384,6 +393,7 @@ fn written(error: io::Error) -> Error {
 }
 
 /// What a copy job that failed said about it.
+#[cfg(unix)]
 fn copy_failed(ended: Ended, errors: &[u8]) -> Error {
     if let Some(error) = ended.error {
         return error;
@@ -399,6 +409,7 @@ fn copy_failed(ended: Ended, errors: &[u8]) -> Error {
 
 /// Sends what is at `source` on this computer for a [`Job::CopyIn`] that the agent has said yes
 /// to, and returns once the guest has it.
+#[cfg(unix)]
 pub fn send_copy(stream: &UnixStream, source: &Path) -> Result<(), Error> {
     let mut sending = stream.try_clone().map_err(lost)?;
     let source = source.to_owned();
@@ -433,6 +444,7 @@ pub fn send_copy(stream: &UnixStream, source: &Path) -> Result<(), Error> {
 /// it at `destination` on this computer. Nothing but what `source` names is written: the guest
 /// isn't trusted. A source that names no file or folder of its own, such as `.`, can only be
 /// copied to a destination that isn't a folder.
+#[cfg(unix)]
 pub fn receive_copy(stream: &UnixStream, source: &str, destination: &Path) -> Result<(), Error> {
     let expected = Path::new(source).file_name();
     if expected.is_none() && destination.is_dir() {
@@ -482,6 +494,7 @@ pub fn receive_copy(stream: &UnixStream, source: &str, destination: &Path) -> Re
 }
 
 /// Reads frames until the end of the job, passing output and errors on.
+#[cfg(unix)]
 fn run_frames(stream: &UnixStream, output: &mut dyn Write, errors: &mut dyn Write) -> Result<Ended, Error> {
     let mut receiving = stream;
     loop {
@@ -505,8 +518,10 @@ fn run_frames(stream: &UnixStream, output: &mut dyn Write, errors: &mut dyn Writ
 }
 
 /// Writes input frames of no more than [`LONGEST_FRAME`], collected from small writes.
+#[cfg(unix)]
 struct FrameWriter<'a>(&'a mut UnixStream);
 
+#[cfg(unix)]
 impl Write for FrameWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = bytes.len().min(LONGEST_FRAME);
@@ -523,6 +538,7 @@ impl Write for FrameWriter<'_> {
 
 /// The output frames of a job as one stream of bytes. Error frames are kept, and the end frame
 /// ends the stream.
+#[cfg(unix)]
 struct FrameReader<'a> {
     stream: &'a UnixStream,
     pending: Vec<u8>,
@@ -532,8 +548,10 @@ struct FrameReader<'a> {
 }
 
 /// What is kept of what a job prints as errors.
+#[cfg(unix)]
 const KEPT_ERRORS: usize = 64 * 1024;
 
+#[cfg(unix)]
 impl Read for FrameReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         while self.offset == self.pending.len() {

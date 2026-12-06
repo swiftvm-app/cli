@@ -32,6 +32,10 @@ use crate::{Context, Error, ErrorCode, Result, random_hex};
 pub(crate) const CONFIG_VERSION: u32 = 2;
 /// Older builds would try to boot these machines with generic EFI firmware.
 pub(crate) const MAC_CONFIG_VERSION: u32 = 3;
+/// Older builds don't know Windows machines, which QEMU runs.
+pub(crate) const WINDOWS_CONFIG_VERSION: u32 = 4;
+/// The newest layout that this build reads.
+const NEWEST_CONFIG_VERSION: u32 = WINDOWS_CONFIG_VERSION;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +43,7 @@ pub enum GuestOs {
     #[default]
     Linux,
     Macos,
+    Windows,
 }
 
 /// What a machine is made of: its `config.json`.
@@ -78,6 +83,19 @@ pub struct Config {
     /// Folders of this computer that the guest sees in `/mnt/shared`. Names are unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
+    /// What a Windows machine installs itself from, until its agent first answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<Install>,
+}
+
+/// The discs that a Windows machine boots with until Windows is installed. Its setup, which runs
+/// unattended, is on the machine's `seed.iso`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Install {
+    /// Microsoft's installation disc, as the user gave it.
+    pub iso: PathBuf,
+    /// The disc of virtio-win drivers, in the cache.
+    pub drivers: PathBuf,
 }
 
 /// A folder of this computer that the guest sees in `/mnt/shared/<name>`.
@@ -135,7 +153,7 @@ impl Config {
         let unreadable =
             |why: String| Error::new(ErrorCode::Io, format!("{} can't be used: {why}.", path.display()));
         let config: Self = serde_json::from_slice(&text).map_err(|error| unreadable(error.to_string()))?;
-        if config.version > MAC_CONFIG_VERSION {
+        if config.version > NEWEST_CONFIG_VERSION {
             return Err(unreadable("it was written by a newer version".into()));
         }
         Ok(config)

@@ -94,10 +94,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
-      - name: Rust, with the targets of the program and of the guest's agent
+      # Links the Windows guest's agent (scripts/zig-windows-cc).
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Rust, with the targets of the program and of the guest's agents
         run: |
           rustup update stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
+            aarch64-pc-windows-gnullvm x86_64-pc-windows-gnullvm
+          echo "REQUIRE_WINDOWS_AGENT=1" >> "$GITHUB_ENV"
 
       - name: The Developer ID certificate, in a keychain of the job's own
         env:
@@ -196,12 +202,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+      # Links the Windows guest's agent (scripts/zig-windows-cc).
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
       - name: Tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q musl-tools
           rustup update stable
-          rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.target }} "$(uname -m)-pc-windows-gnullvm"
+          echo "REQUIRE_WINDOWS_AGENT=1" >> "$GITHUB_ENV"
       - name: Build, with passt and virtiofsd
         run: |
           scripts/build.sh ${{ matrix.target }}

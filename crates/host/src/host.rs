@@ -2,6 +2,7 @@
 //! put together.
 
 mod macos;
+mod windows;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -44,6 +45,7 @@ const EXPORTED_LAYER: &str = "image.layer";
 enum Source {
     Catalog(images::Image),
     Macos,
+    Windows,
     Saved(SavedImage),
 }
 
@@ -60,6 +62,10 @@ pub struct CreateOptions {
     pub image: String,
     /// An Apple restore image for a fresh macOS installation.
     pub ipsw: Option<PathBuf>,
+    /// Microsoft's disc of Windows, which a Windows machine installs itself from.
+    pub iso: Option<PathBuf>,
+    /// The edition of Windows on that disc to install, as the disc names it: `Windows 11 Pro`.
+    pub edition: Option<String>,
     pub name: Option<String>,
     pub cpus: Option<u32>,
     /// In bytes.
@@ -374,6 +380,19 @@ fn summary(store: &Store, directory: &Path, name: &str) -> Machine {
     machine
 }
 
+/// The folders that `create --share` names, as the machine shares them.
+fn create_shares(options: &CreateOptions) -> Result<Vec<store::Share>> {
+    let mut shares = Vec::new();
+    for folder in &options.shares {
+        shares::add(
+            &mut shares,
+            shares::new(folder, None, false)?,
+            options.name.as_deref().unwrap_or(&options.image),
+        )?;
+    }
+    Ok(shares)
+}
+
 /// Why a change to what a running machine shares waits for its next start.
 fn started_by_older_build(name: &str) -> Error {
     Error::new(
@@ -446,6 +465,18 @@ impl Host {
                 created: None,
             })
             .collect();
+        if engine::windows_supported() && matches!(saved::find(&self.store, "windows"), Ok(None)) {
+            found.push(ImageSummary {
+                id: "windows".into(),
+                name: "Windows 11, from Microsoft's ISO".into(),
+                os: GuestOs::Windows,
+                kind: ImageKind::Catalog,
+                cached: false,
+                size: None,
+                user: None,
+                created: None,
+            });
+        }
         if engine::mac_supported() && matches!(saved::find(&self.store, "macos"), Ok(None)) {
             found.push(ImageSummary {
                 id: "macos".into(),
@@ -465,7 +496,9 @@ impl Host {
                 .map(|image| {
                     let layer = match image.os {
                         GuestOs::Macos => Some(crate::mac_storage::image_disk(&self.store, &image)),
-                        GuestOs::Linux => image.hash().ok().map(|hash| layers::path(&self.store, &hash)),
+                        GuestOs::Linux | GuestOs::Windows => {
+                            image.hash().ok().map(|hash| layers::path(&self.store, &hash))
+                        }
                     };
                     ImageSummary {
                         name: image.description(),
@@ -503,6 +536,7 @@ impl Host {
         match saved::find(&self.store, name)? {
             Some(image) => Ok(Source::Saved(image)),
             None if name == "macos" => Ok(Source::Macos),
+            None if name == "windows" => Ok(Source::Windows),
             None => Err(Error::new(
                 ErrorCode::NotFound,
                 format!("There is no image called \"{name}\". `{NAME} images` lists them."),
@@ -526,6 +560,16 @@ impl Host {
             }
         }
         match &source {
+            Source::Windows => return self.create_windows(options, progress),
+            Source::Saved(saved) if saved.os == GuestOs::Windows => {
+                return Err(windows::no_saved_images());
+            }
+            _ if options.iso.is_some() || options.edition.is_some() => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "--iso and --edition apply only to create windows.",
+                ));
+            }
             Source::Macos => return self.create_mac(options, None, progress),
             Source::Saved(saved) if saved.os == GuestOs::Macos => {
                 return self.create_mac(options, Some(saved), progress);
@@ -538,14 +582,7 @@ impl Host {
             }
             _ => {}
         }
-        let mut shares = Vec::new();
-        for folder in &options.shares {
-            shares::add(
-                &mut shares,
-                shares::new(folder, None, false)?,
-                options.name.as_deref().unwrap_or(&options.image),
-            )?;
-        }
+        let shares = create_shares(&options)?;
         let scripts = options
             .scripts
             .iter()
@@ -572,7 +609,7 @@ impl Host {
             Some(Some(disk)) => Some(disk),
             None => None,
         };
-        engine::prepare(&self.cache, &mut |received, total| {
+        engine::prepare(GuestOs::Linux, &self.cache, &mut |received, total| {
             progress(Progress::DownloadingEngine { received, total })
         })?;
 
@@ -580,6 +617,7 @@ impl Host {
         // run before as another machine.
         let (parent, user, disk, automatic, copy) = match &source {
             Source::Macos => unreachable!("macOS uses the restore installer"),
+            Source::Windows => unreachable!("Windows installs itself from its disc"),
             Source::Saved(image) => {
                 if image.arch != ARCH {
                     return Err(Error::new(
@@ -706,6 +744,7 @@ impl Host {
             automatic,
             nested: options.nested,
             shares,
+            install: None,
         };
 
         self.publish_machine(
@@ -813,7 +852,7 @@ impl Host {
                 ),
             ));
         }
-        engine::prepare(&self.cache, &mut |_, _| {})?;
+        engine::prepare(config.os, &self.cache, &mut |_, _| {})?;
         match client::start(&self.program, &directory, gui) {
             // Someone else was starting it at the same moment, which is as good if they managed.
             Err(error) if error.code == ErrorCode::Running => match client::status(&directory) {
@@ -888,11 +927,14 @@ impl Host {
             _ = std::fs::remove_file(process.socket);
         }
         if let Ok(config) = Config::load(directory) {
+            if config.os == GuestOs::Windows {
+                engine::end_machine_left_behind(directory);
+            }
             let shared = config
                 .shares
                 .iter()
                 .map(|share| engine::share_socket_name(&share.name));
-            let names = ["disk", "vnc", "api", "vsock", "network"].map(String::from);
+            let names = ["disk", "vnc", "api", "vsock", "network", "qmp", "agent"].map(String::from);
             for name in names.into_iter().chain(shared) {
                 if let Ok(socket) = socket_path(directory, &config.id, &name)
                     && !socket.starts_with(directory)
@@ -926,12 +968,6 @@ impl Host {
         let directory = self.store.find(name)?;
         let share = shares::new(folder, share_name, read_only)?;
         Config::update(&directory, |config| {
-            if config.os == GuestOs::Macos {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "Automatic shared-folder mounts require a Linux guest.",
-                ));
-            }
             shares::add(&mut config.shares, share.clone(), name)
         })?;
         match self.apply_shares(&directory) {
@@ -1228,6 +1264,9 @@ impl Host {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<ImageSummary> {
         saved::check_new_name(&self.store, image)?;
+        if Config::load(&self.store.find(name)?)?.os == GuestOs::Windows {
+            return Err(windows::no_saved_images());
+        }
         let held = self.hold_stopped(name)?;
         let from = saved::find(&self.store, &held.config.image)
             .ok()
@@ -1598,12 +1637,19 @@ impl Host {
         user: Option<&str>,
     ) -> Result<()> {
         let (directory, user) = self.guest_account(name, user)?;
+        // Windows takes `/` as `\`, which this computer's paths don't: with it, the name that
+        // the copy goes by is the same on both ends.
+        let source = if Config::load(&directory)?.os == GuestOs::Windows {
+            source.replace('\\', "/")
+        } else {
+            source.to_string()
+        };
         let job = Job::CopyOut {
-            path: source.to_string(),
+            path: source.clone(),
             user,
         };
         let (stream, _) = guest::start(&directory, &job)?;
-        receive_copy(&stream, source, destination)
+        receive_copy(&stream, &source, destination)
     }
 
     /// A connection to a TCP port of the guest itself, as a program there would make to
@@ -1845,6 +1891,7 @@ mod tests {
             automatic: None,
             nested: false,
             shares: Vec::new(),
+            install: None,
         }
         .save(&staged.directory)
         .unwrap();

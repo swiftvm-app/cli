@@ -61,6 +61,32 @@ const FIRMWARE: Pinned = if cfg!(target_arch = "aarch64") {
     }
 };
 
+/// The release of this repository that QEMU, which runs Windows machines, is downloaded from. Its
+/// files are built by scripts/build-qemu.sh, and published with their checksums by
+/// .github/workflows/qemu.yml, which tags the release so.
+const QEMU_RELEASE: &str = "https://github.com/swiftvm-app/cli/releases/download/qemu-11.1.4-1";
+/// The folder of the cache that it goes in, of its own for each release.
+const QEMU_FOLDER: &str = "engine/qemu-11.1.4-1";
+
+/// QEMU's program, as it is called, and on which system it runs.
+const QEMU_PROGRAM: &str = if cfg!(target_arch = "aarch64") {
+    "qemu-system-aarch64"
+} else {
+    "qemu-system-x86_64"
+};
+/// The UEFI firmware that QEMU boots, and the blank store of its variables that each machine
+/// gets a copy of.
+const QEMU_FIRMWARE: &str = if cfg!(target_arch = "aarch64") {
+    "edk2-aarch64-code.fd"
+} else {
+    "edk2-x86_64-code.fd"
+};
+const QEMU_VARIABLES: &str = if cfg!(target_arch = "aarch64") {
+    "edk2-arm-vars.fd"
+} else {
+    "edk2-i386-vars.fd"
+};
+
 const PASST: &str = "passt";
 const VIRTIOFSD: &str = "virtiofsd";
 /// Where distributions put virtiofsd, which isn't on the `PATH`.
@@ -125,6 +151,175 @@ pub(crate) fn find(cache: &Path) -> Result<Tools> {
         firmware: pinned(cache, &FIRMWARE)?,
         passt: passt()?,
     })
+}
+
+/// What runs Windows machines: QEMU, its firmware, and the blank store of the firmware's
+/// variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Qemu {
+    pub program: PathBuf,
+    pub firmware: PathBuf,
+    pub variables: PathBuf,
+}
+
+/// Whether a QEMU is built for this computer: a Mac with Apple silicon, or Linux.
+pub(crate) fn qemu_supported() -> bool {
+    cfg!(any(
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))
+}
+
+/// The files of a QEMU release for this computer: the name each is published under, compressed,
+/// and its own name.
+fn qemu_assets() -> [(String, &'static str); 3] {
+    let system = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    [
+        (format!("{QEMU_PROGRAM}-{system}.zst"), QEMU_PROGRAM),
+        (format!("{QEMU_FIRMWARE}.zst"), QEMU_FIRMWARE),
+        (format!("{QEMU_VARIABLES}.zst"), QEMU_VARIABLES),
+    ]
+}
+
+/// The QEMU that the user chose with `<NAME>_QEMU`, whose firmware is next to it or where its
+/// installation keeps it, `../share/qemu`, as Homebrew's and a build's do.
+fn chosen_qemu() -> Result<Option<Qemu>> {
+    let variable = proto::variable("QEMU");
+    let Some(program) = std::env::var_os(&variable).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let program = PathBuf::from(program);
+    if !program.is_file() {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            format!("{variable} names {}, which isn't a program.", program.display()),
+        ));
+    }
+    let folder = program.parent().unwrap_or(Path::new("."));
+    let places = [folder.to_owned(), folder.join("../share/qemu")];
+    let find = |name: &str| {
+        places
+            .iter()
+            .map(|place| place.join(name))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "{name}, the firmware that {} boots, isn't next to it or in ../share/qemu.",
+                        program.display()
+                    ),
+                )
+            })
+    };
+    Ok(Some(Qemu {
+        firmware: find(QEMU_FIRMWARE)?,
+        variables: find(QEMU_VARIABLES)?,
+        program,
+    }))
+}
+
+/// QEMU and its firmware next to this program, where an app that bundles the library puts them.
+fn qemu_beside_program() -> Option<Qemu> {
+    Some(Qemu {
+        program: beside_program(QEMU_PROGRAM)?,
+        firmware: beside_program(QEMU_FIRMWARE)?,
+        variables: beside_program(QEMU_VARIABLES)?,
+    })
+}
+
+fn qemu_in_cache(cache: &Path) -> Option<Qemu> {
+    let folder = cache.join(QEMU_FOLDER);
+    let found = |name: &str| Some(folder.join(name)).filter(|path| path.is_file());
+    Some(Qemu {
+        program: found(QEMU_PROGRAM)?,
+        firmware: found(QEMU_FIRMWARE)?,
+        variables: found(QEMU_VARIABLES)?,
+    })
+}
+
+fn no_qemu() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "Windows machines need a Mac with Apple silicon, or Linux.",
+    )
+}
+
+/// Has QEMU ready for Windows machines, downloading it into `cache` unless the user chose one or
+/// it is next to this program. `progress` is told how many bytes have arrived, and of how many.
+pub(crate) fn fetch_qemu(cache: &Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Qemu> {
+    if !qemu_supported() {
+        return Err(no_qemu());
+    }
+    if let Some(chosen) = chosen_qemu()? {
+        return Ok(chosen);
+    }
+    if let Some(found) = qemu_beside_program() {
+        return Ok(found);
+    }
+    let checksums = format!("{QEMU_RELEASE}/SHA256SUMS");
+    for (asset, name) in qemu_assets() {
+        let unpacked = cache.join(QEMU_FOLDER).join(name);
+        if unpacked.is_file() {
+            continue;
+        }
+        let url = format!("{QEMU_RELEASE}/{asset}");
+        let compressed = download::fetch_file(
+            cache,
+            &Wanted {
+                url: &url,
+                folder: QEMU_FOLDER,
+                file_name: &asset,
+                algorithm: Algorithm::Sha256,
+                digest: Digest::Published(&checksums),
+            },
+            progress,
+        )?;
+        unpack(&compressed, &unpacked)?;
+        if name == QEMU_PROGRAM {
+            make_runnable(&unpacked)?;
+        }
+    }
+    qemu_in_cache(cache)
+        .ok_or_else(|| Error::new(ErrorCode::Io, "QEMU was downloaded, and isn't in the cache."))
+}
+
+/// Writes what the zstd file `compressed` holds to `file`, which is never seen half written.
+fn unpack(compressed: &Path, file: &Path) -> Result<()> {
+    let partial = file.with_extension(format!("{}.partial", std::process::id()));
+    let result = (|| {
+        let input = std::fs::File::open(compressed).at("open", compressed)?;
+        let mut output = std::fs::File::create(&partial).at("create", &partial)?;
+        zstd::stream::copy_decode(input, &mut output).at("unpack", compressed)?;
+        output.sync_all().at("write", &partial)?;
+        std::fs::rename(&partial, file).at("write", file)
+    })();
+    if result.is_err() {
+        _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
+/// Finds QEMU for a Windows machine, without downloading anything.
+pub(crate) fn find_qemu(cache: &Path) -> Result<Qemu> {
+    if !qemu_supported() {
+        return Err(no_qemu());
+    }
+    if let Some(chosen) = chosen_qemu()? {
+        return Ok(chosen);
+    }
+    qemu_beside_program()
+        .or_else(|| qemu_in_cache(cache))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "QEMU isn't in the cache. Starting the machine again downloads it.",
+            )
+        })
 }
 
 /// passt next to this program, or on the `PATH`. It has to be one that serves vhost-user, which

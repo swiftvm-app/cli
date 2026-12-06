@@ -1,6 +1,6 @@
 # svm
 
-Run Linux virtual machines on macOS and Linux, and macOS virtual machines on Apple silicon Macs. Each running machine has its own process.
+Run Linux virtual machines on macOS and Linux, macOS virtual machines on Apple silicon Macs, and Windows 11 virtual machines on both. Each running machine has its own process.
 
 ![svm creating, starting and running commands in a Debian machine](docs/demo.gif)
 
@@ -30,6 +30,7 @@ scripts/install.sh ~/bin      # or into another folder
 | System | Needs | Gets |
 |---|---|---|
 | macOS 14 or later | Rust, and the Linux musl target for this processor (`rustup target add aarch64-unknown-linux-musl`), which the guest agent is built for | The program, signed with the virtualization entitlement |
+| Either | For Windows guests: [zig](https://ziglang.org) and the Windows target for this processor (`rustup target add aarch64-pc-windows-gnullvm`, or `x86_64-pc-windows-gnullvm`). Without them, the build warns and can't create Windows machines | The Windows guest agent, inside the program |
 | Linux with KVM | Rust with the musl target for this processor, `musl-tools`, a C compiler and `curl`, and Docker for `virtiofsd`. The user must be in the `kvm` group | A static program, with `passt` and `virtiofsd` next to it. Without Docker, shared folders use the system's `virtiofsd` |
 
 Installing again while machines run is safe: they keep the program they started with. To uninstall, delete the program (and `passt` and `virtiofsd` on Linux) from the folder.
@@ -74,9 +75,32 @@ svm ssh dev-mac
 svm stop dev-mac
 ```
 
-Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Image archive transfer, shared-folder mounts and VNC desktop commands currently support Linux guests.
+Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Image archive transfer and VNC desktop commands currently support Linux guests.
 
 When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
+
+## Run a Windows guest
+
+On an Apple silicon Mac or on Linux with KVM, install Windows 11 from Microsoft's ISO for your processor: [Arm64](https://www.microsoft.com/software-download/windows11arm64) on a Mac, x64 on most Linux computers.
+
+```sh
+svm create windows --iso ~/Downloads/Win11_24H2_English_Arm64.iso --name win
+svm start win
+svm wait win
+```
+
+The first start installs Windows unattended, which takes 10 to 30 minutes. `wait` returns once the guest agent answers. Windows machines run on QEMU, which `svm` downloads once, the first time it needs it: a build of its own, published with its releases, under 10 MB. `SVM_QEMU` names another `qemu-system-*` program, with its EDK2 firmware next to it or in `../share/qemu`.
+
+`create windows` also downloads the virtio-win drivers (about 880 MB) and OpenSSH for Windows, once. It installs Windows 11 Pro without activating it; `--edition` picks another edition on the ISO, such as `"Windows 11 Home"`. Each machine defaults to 8 GiB of memory and a 64 GiB sparse disk. Without `--password`, the account gets a random password that nobody needs: `exec`, `cp` and `ssh` don't ask for one.
+
+```sh
+svm exec win -- cmd /c ver
+svm cp README.md win:README.md
+svm ssh win
+svm stop win
+```
+
+Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts, nested virtualization and `image save` don't, yet.
 
 ## Release
 

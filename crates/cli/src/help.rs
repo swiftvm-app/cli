@@ -95,7 +95,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "share",
                 "<machine> <folder> [options]",
-                "Mount a host folder at /mnt/shared/<name>. A running guest gets the share immediately. Files it writes belong to the host user.",
+                "Share a host folder: /mnt/shared/<name> on Linux, /Volumes/My Shared Files/<name> on macOS, Z:\\<name> on Windows. A running guest gets the share immediately. Files it writes belong to the host user.",
             ),
             (
                 "unshare",
@@ -263,6 +263,14 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
                 "--ipsw <file>",
                 "Install macOS from a local restore image, or supply the original IPSW for an older saved Mac. Fresh installations default to a compatible download from Apple.",
             ),
+            (
+                "--iso <file>",
+                "Install Windows from Microsoft's Windows 11 ISO for this computer's processor. Required for create windows.",
+            ),
+            (
+                "--edition <name>",
+                "The Windows edition on the ISO to install. Defaults to \"Windows 11 Pro\". Windows isn't activated.",
+            ),
             ("--name <name>", "Machine name. Defaults to the image name."),
             (
                 "--cpus <count>",
@@ -270,11 +278,11 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "--memory <size>",
-                "Guest memory, such as 4G or 512M. Defaults to 4G for Linux and 8G for macOS.",
+                "Guest memory, such as 4G or 512M. Defaults to 4G for Linux and 8G for macOS and Windows.",
             ),
             (
                 "--disk <size>",
-                "Virtual disk capacity. Defaults to 32G for Linux and 64G for macOS.",
+                "Virtual disk capacity. Defaults to 32G for Linux and 64G for macOS and Windows.",
             ),
             ("--user <name>", "Guest account. Defaults to your host username."),
             (
@@ -542,6 +550,11 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 ui,
                 "Example",
                 invocation(ui, "create", "debian-13 --name dev --memory 2G"),
+            ));
+            sections.push(section(
+                ui,
+                "Windows",
+                invocation(ui, "create", "windows --iso Win11.iso --name win"),
             ));
         }
         "start" | "stop" => sections.push(restart_example(ui)),

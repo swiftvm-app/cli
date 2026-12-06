@@ -77,7 +77,12 @@ fn update(directory: &Path, mut connection: Connection) -> Result<Connection> {
     let program = match crate::Config::load(directory)?.os {
         crate::store::GuestOs::Linux => AGENT,
         crate::store::GuestOs::Macos => crate::mac_tools::program()?,
+        crate::store::GuestOs::Windows => crate::WINDOWS_AGENT,
     };
+    // A build without the Windows agent (without zig) keeps the guest's, whatever its age.
+    if program.is_empty() {
+        return Ok(connection);
+    }
     ask(
         &mut connection.stream,
         &Job::Update {

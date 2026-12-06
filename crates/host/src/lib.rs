@@ -30,6 +30,8 @@ mod scripts;
 mod seed;
 mod shares;
 mod store;
+mod webdav;
+mod windows;
 
 pub use desktop::{Button, Direction, Picture};
 pub use disk::layer::CLUSTER as LAYER_CLUSTER;
@@ -44,7 +46,7 @@ pub use proto::{Error, ErrorCode, Input, NAME, Result, SCREEN_PORT, ScreenSize};
 pub use saved::ImageKind;
 pub use scripts::built_in as setup_scripts;
 pub use shares::{ShareInfo, guest_path as shared_path};
-pub use store::{Automatic, Config, DiskConfig, DiskFormat, GuestOs, Share, Snapshot, Store};
+pub use store::{Automatic, Config, DiskConfig, DiskFormat, GuestOs, Install, Share, Snapshot, Store};
 
 use std::fmt::Display;
 use std::path::Path;
@@ -87,6 +89,8 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String> {
 
 /// The guest's agent, a static Linux program for this computer's processor.
 pub(crate) const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent"));
+/// The agent of Windows guests, a Windows program for this computer's processor.
+pub(crate) const WINDOWS_AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-windows.exe"));
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const MAC_AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent-macos"));
 /// When it was built, in seconds since 1970.

@@ -358,12 +358,15 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             let arguments = Arguments::parse(
                 words,
                 &[
-                    "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw",
+                    "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw", "iso",
+                    "edition",
                 ],
                 &["nested"],
             )?;
             let options = CreateOptions {
                 ipsw: arguments.value("ipsw").map(Into::into),
+                iso: arguments.value("iso").map(Into::into),
+                edition: arguments.value("edition"),
                 image: arguments.subject("image")?.to_string(),
                 name: arguments.value("name"),
                 cpus: arguments.number("cpus")?,
@@ -386,6 +389,12 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 eprintln!(
                     "Run {NAME} start {} --gui and create the account {} in Setup Assistant.",
                     machine.name, machine.user
+                );
+            }
+            if machine.os == host::GuestOs::Windows && !json {
+                eprintln!(
+                    "Run {NAME} start {name} to install Windows, and {NAME} wait {name} until it is ready: that takes a while.",
+                    name = machine.name
                 );
             }
             Ok(json!({ "machine": machine }))

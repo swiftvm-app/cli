@@ -1,0 +1,168 @@
+# Builds QEMU, which runs Windows machines, and publishes it as a release of its own, from the
+# Actions tab (QEMU, then Run workflow) or with
+#
+#   gh workflow run qemu.yml -f revision=1
+#
+# scripts/build-qemu.sh says which QEMU. The release is tagged qemu-<version>-<revision>, the tag
+# that crates/host/src/engine/tools.rs downloads from, and holds for each system the program and
+# the firmware, each compressed with zstd, their SHA256SUMS, and the sources they were built from,
+# which QEMU's license asks to be offered with them. It is never the latest release: install.sh
+# and the Homebrew tap go on finding the program's.
+name: QEMU
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Revision of this QEMU version's build, starting at 1"
+        required: true
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS arm64, signed and notarized
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: brew install meson ninja pkg-config python@3.13
+      - name: The Developer ID certificate, in a keychain of the job's own
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ] || [ -z "$KEYCHAIN_PASSWORD" ]; then
+            echo "::error::The DEVELOPER_ID_APPLICATION_CERTIFICATE and KEYCHAIN_PASSWORD secrets aren't set."
+            exit 1
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::The certificate has no Developer ID Application identity."
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Build and sign
+        run: |
+          scripts/build-qemu.sh dist
+          codesign --verify --strict --verbose=2 dist/qemu-system-aarch64
+          dist/qemu-system-aarch64 --version
+      - name: Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir notarize && cp dist/qemu-system-aarch64 notarize/
+          ditto -c -k --keepParent notarize "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --wait --output-format json \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" > "$RUNNER_TEMP/notarized.json" || true
+          cat "$RUNNER_TEMP/notarized.json"
+          status=$(jq -r '.status // empty' "$RUNNER_TEMP/notarized.json")
+          if [ "$status" != Accepted ]; then
+            echo "::error::Notarization ended with \"$status\"."
+            exit 1
+          fi
+      - name: Package
+        run: |
+          mkdir out
+          zstd -19 -q dist/qemu-system-aarch64 -o out/qemu-system-aarch64-macos.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-macos
+          path: out/*
+          if-no-files-found: error
+      - name: Delete the keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            firmware: edk2-x86_64-code.fd edk2-i386-vars.fd
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            firmware: edk2-aarch64-code.fd edk2-arm-vars.fd
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          scripts/build-qemu.sh dist
+          file dist/qemu-system-${{ matrix.arch }} | grep -q 'statically linked'
+          dist/qemu-system-${{ matrix.arch }} --version
+      - name: Package
+        run: |
+          mkdir out
+          zstd -19 -q dist/qemu-system-${{ matrix.arch }} -o out/qemu-system-${{ matrix.arch }}-linux.zst
+          for file in ${{ matrix.firmware }}; do zstd -19 -q "dist/$file" -o "out/$file.zst"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-linux-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: The GitHub release
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REVISION: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qemu-*
+          merge-multiple: true
+          path: out
+      # The sources, as the build script fetched them, and the script itself.
+      - name: Sources and SHA256SUMS
+        run: |
+          value() { sed -n "s/^$1=//p" scripts/build-qemu.sh; }
+          version=$(value qemu_version)
+          glib=$(value glib_version)
+          slirp=$(value slirp_version)
+          curl -fsSL -o "out/qemu-$version.tar.xz" "https://download.qemu.org/qemu-$version.tar.xz"
+          curl -fsSL -o "out/glib-$glib.tar.xz" "https://download.gnome.org/sources/glib/${glib%.*}/glib-$glib.tar.xz"
+          curl -fsSL -o "out/libslirp-v$slirp.tar.gz" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$slirp/libslirp-v$slirp.tar.gz"
+          cp scripts/build-qemu.sh config/qemu.entitlements out/
+          echo "$(value qemu_sha256)  out/qemu-$version.tar.xz" | sha256sum -c -
+          echo "$(value glib_sha256)  out/glib-$glib.tar.xz" | sha256sum -c -
+          echo "$(value slirp_sha256)  out/libslirp-v$slirp.tar.gz" | sha256sum -c -
+          (cd out && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          echo "TAG=qemu-$version-$REVISION" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish
+        run: |
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "::error::$TAG is already released. Give a newer revision."
+            exit 1
+          fi
+          gh release create "$TAG" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "QEMU $VERSION for Windows machines ($REVISION)" \
+            --notes "QEMU $VERSION, built by scripts/build-qemu.sh for Windows machines, which download it from here. QEMU is GPL-2.0, glib LGPL-2.1 and libslirp BSD-3-Clause: their sources are attached."
