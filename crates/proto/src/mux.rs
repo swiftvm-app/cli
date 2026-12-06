@@ -10,11 +10,14 @@
 //! Each side has a session, a number of its own that a new start of it chooses anew. A side that
 //! meets a new session of the other drops every channel: the guest restarted, or its agent did.
 //! Until a side knows that the other has its session, it reads nothing but hellos, which leaves out
-//! what the other wrote to an agent that has gone. Frames start with [`MAGIC`], which a side looks
-//! for again after a frame that was cut off.
+//! what the other wrote to an agent that has gone. Frames start with [`MAGIC`] and end with [`END`].
+//! A frame that was cut off is made up by what comes after it, which doesn't end it with END: it
+//! is dropped, and a side looks for MAGIC again from there. Each start of a side first writes
+//! zeros enough to make up any frame, so that a frame that its last start cut off is dropped at
+//! once, rather than once the new start's hellos have made it up.
 //!
 //! ```text
-//! frame   MAGIC  kind: u8  0 0 0  channel: u32  length: u32  payload
+//! frame   MAGIC  kind: u8  0 0 0  channel: u32  length: u32  payload  END
 //! hello   my session: u64, your session as I know it: u64 (0 if I don't),
 //!         whether I know that you know mine: u8, which a side that doesn't is answered for
 //! open    port: u32                            host → guest
@@ -39,9 +42,13 @@ use crate::relay::Connection;
 
 /// What every frame starts with.
 pub const MAGIC: [u8; 4] = *b"SVMX";
+/// What every frame ends with.
+pub const END: [u8; 4] = *b"XMVS";
 const HEADER: usize = 16;
 /// The most that one frame carries.
 pub const LARGEST_PAYLOAD: usize = 32 * 1024;
+/// The longest frame: as many zeros make up the rest of any frame that was cut off.
+const LONGEST_FRAME: usize = HEADER + LARGEST_PAYLOAD + END.len();
 /// How many bytes of a channel may be on their way, in each direction, before the reader has
 /// taken them.
 pub const WINDOW: u32 = 256 * 1024;
@@ -89,17 +96,19 @@ struct Frame {
 }
 
 fn encode(kind: Kind, channel: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEADER + payload.len());
+    let mut frame = Vec::with_capacity(HEADER + payload.len() + END.len());
     frame.extend_from_slice(&MAGIC);
     frame.extend_from_slice(&[kind as u8, 0, 0, 0]);
     frame.extend_from_slice(&channel.to_le_bytes());
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend_from_slice(payload);
+    frame.extend_from_slice(&END);
     frame
 }
 
 /// Reads frames from a stream that may hold what isn't one: what is left of a frame that was cut
-/// off, or bytes that were never meant for this side. Those are skipped.
+/// off, the frame itself, made up by what came after it, or bytes that were never meant for this
+/// side. Those are skipped.
 struct Frames<R> {
     reader: R,
     buffer: Vec<u8>,
@@ -142,11 +151,17 @@ impl<R: Read> Frames<R> {
                 self.buffer.drain(..1);
                 continue;
             };
-            if self.buffer.len() < HEADER + length {
+            let end = HEADER + length;
+            if self.buffer.len() < end + END.len() {
                 return None;
             }
-            let payload = self.buffer[HEADER..HEADER + length].to_vec();
-            self.buffer.drain(..HEADER + length);
+            if self.buffer[end..end + END.len()] != END {
+                // Cut off, and made up by what came after it, which may hold frames.
+                self.buffer.drain(..1);
+                continue;
+            }
+            let payload = self.buffer[HEADER..end].to_vec();
+            self.buffer.drain(..end + END.len());
             return Some(Frame {
                 kind,
                 channel,
@@ -277,6 +292,13 @@ impl<C: Connection> Mux<C> {
             // so that a stream that nobody reads holds up nothing else.
             let inner = inner.clone();
             std::thread::spawn(move || {
+                // Zeros, which hold no MAGIC, before anything else: they make up a frame that the
+                // last start of this side cut off, and that the other side would wait for the rest
+                // of, with this start's hellos. It is dropped, as zeros don't end it with END.
+                if inner.write(&vec![0; LONGEST_FRAME]).is_err() {
+                    inner.end();
+                    return;
+                }
                 let mut last = Instant::now() - HELLO_INTERVAL;
                 loop {
                     let (said, peer) = {
@@ -409,9 +431,12 @@ fn hello(mine: u64, theirs: Option<u64>, synced: bool) -> Vec<u8> {
 
 impl<C: Connection> Inner<C> {
     fn send(&self, kind: Kind, channel: u32, payload: &[u8]) -> io::Result<()> {
-        let frame = encode(kind, channel, payload);
+        self.write(&encode(kind, channel, payload))
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<()> {
         let mut writer = self.writer.lock().unwrap();
-        writer.write_all(&frame)?;
+        writer.write_all(bytes)?;
         writer.flush()
     }
 
@@ -607,7 +632,10 @@ impl<C: Connection> Inner<C> {
                             open.unread = open.unread.saturating_sub(bytes.len() as u32);
                         }
                         let credit = (bytes.len() as u32).to_le_bytes();
+                        // A write that failed may have left part of a frame: nothing after it
+                        // would be read right.
                         if inner.send(Kind::Credit, channel, &credit).is_err() {
+                            inner.end();
                             break;
                         }
                     }
@@ -844,8 +872,8 @@ mod tests {
             .write_all(b"SVMX\x05\0\0\0\x01\0\0\0\xff\0\0\0half")
             .unwrap();
         guest_end.write_all(b"noise SVM").unwrap();
-        // The first of them go to make up the frame that was cut off, as they would if the
-        // guest said hello again and again, as it does until it is answered.
+        // The first of them make up the frame that was cut off, which doesn't end with END: it
+        // is dropped, and they are found again.
         for _ in 0..10 {
             guest_end
                 .write_all(&encode(Kind::Hello, 0, &hello(11, Some(host_session), true)))
@@ -883,5 +911,69 @@ mod tests {
         stream.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
         assert!(!host.connected() || host.inner.state.lock().unwrap().channels.is_empty());
+    }
+
+    #[test]
+    fn a_new_start_is_met_at_once_after_the_last_cut_off_a_frame() {
+        let (host_end, mut guest_end) = UnixStream::pair().unwrap();
+        let host: Mux<UnixStream> = Mux::start(host_end.try_clone().unwrap(), host_end, None);
+        // The agent that goes, which the test plays.
+        let mut frames = Frames {
+            reader: guest_end.try_clone().unwrap(),
+            buffer: Vec::new(),
+        };
+        let host_session = loop {
+            let frame = frames.next().unwrap().unwrap();
+            if frame.kind == Kind::Hello {
+                break u64::from_le_bytes(frame.payload[..8].try_into().unwrap());
+            }
+        };
+        guest_end
+            .write_all(&encode(Kind::Hello, 0, &hello(5, Some(host_session), true)))
+            .unwrap();
+        let opened = {
+            let host = host.clone();
+            std::thread::spawn(move || {
+                let (mine, theirs) = UnixStream::pair().unwrap();
+                host.open(3, theirs, Duration::from_secs(5)).map(|()| mine)
+            })
+        };
+        let channel = loop {
+            let frame = frames.next().unwrap().unwrap();
+            if frame.kind == Kind::Open {
+                break frame.channel;
+            }
+        };
+        guest_end.write_all(&encode(Kind::Accept, channel, &[])).unwrap();
+        let mut old = opened.join().unwrap().unwrap();
+        old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // It goes while it writes the most that a frame carries.
+        let cut = encode(Kind::Data, channel, &[0; LARGEST_PAYLOAD]);
+        guest_end.write_all(&cut[..HEADER + 4000]).unwrap();
+
+        // The next start of the agent, whose hellos would otherwise make up the rest, for minutes.
+        let accept: Accept<UnixStream> = Box::new(|port| {
+            let (mine, theirs) = UnixStream::pair()?;
+            std::thread::spawn(move || {
+                let mut writing = mine.try_clone().unwrap();
+                writing.write_all(&port.to_le_bytes()).unwrap();
+            });
+            Ok(theirs)
+        });
+        let guest = Mux::start(guest_end.try_clone().unwrap(), guest_end, Some(accept));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(host.connected() && host.inner.state.lock().unwrap().peer == Some(guest.inner.session)) {
+            assert!(Instant::now() < deadline, "the host doesn't meet the new start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut new = open(&host, 9).unwrap();
+        let mut port = [0; 4];
+        new.read_exact(&mut port).unwrap();
+        assert_eq!(port, 9u32.to_le_bytes());
+        // Nothing of the frame that was cut off, nor of the zeros that made it up, reached the
+        // old agent's channel, which ended with it.
+        let mut rest = Vec::new();
+        old.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
     }
 }

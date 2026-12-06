@@ -113,7 +113,8 @@ pub const WINDOWS_SHARED: &str = "Z:";
 /// A command to run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exec {
-    /// The program and its arguments. No shell reads them.
+    /// The program and its arguments. No shell reads them: a Windows guest refuses, for a batch
+    /// file (.bat, .cmd), which cmd.exe runs, those that cmd.exe would read.
     pub arguments: Vec<String>,
     /// The account to run it as.
     pub user: String,

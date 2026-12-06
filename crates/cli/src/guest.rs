@@ -29,10 +29,12 @@ impl<W: Write> Write for Unbuffered<W> {
     }
 }
 
-/// The exit status that tells how a command in the guest ended, as a shell tells it.
+/// The exit status that tells how a command in the guest ended, as a shell tells it. A failure
+/// whose status has nothing in its low byte, as a Windows error code may not, is still one.
 fn exit_status(ended: &Ended) -> u8 {
     match (ended.status, ended.signal) {
         _ if ended.timed_out => 124,
+        (Some(status), _) if status != 0 && status as u8 == 0 => 1,
         (Some(status), _) => status as u8,
         (None, Some(signal)) => 128 + signal as u8,
         (None, None) => 1,
@@ -99,7 +101,7 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 for (index, share) in machine.shares.iter().enumerate() {
                     rows.push((
                         if index == 0 { "Shared" } else { "" },
-                        plain(&crate::share_line(share)),
+                        plain(&crate::share_line(machine.os, share)),
                     ));
                 }
                 println!("{}\n{}", ui.paint(Tone::Heading, "Machine"), ui.pairs(&rows));
@@ -527,5 +529,26 @@ mod tests {
         assert_eq!(command.len(), 5);
         let linux = authorize(host::GuestOs::Linux, "ssh-ed25519 AAAA");
         assert_eq!(linux[..2], ["sh", "-c"]);
+    }
+
+    #[test]
+    fn a_failure_keeps_failing_in_one_byte() {
+        let status = |status: Option<i32>, signal: Option<i32>, timed_out: bool| {
+            exit_status(&Ended {
+                status,
+                signal,
+                timed_out,
+                error: None,
+            })
+        };
+        assert_eq!(status(Some(0), None, false), 0);
+        assert_eq!(status(Some(3), None, false), 3);
+        assert_eq!(status(Some(259), None, false), 3);
+        // NTSTATUS and HRESULT codes, whose low byte may be 0.
+        assert_eq!(status(Some(256), None, false), 1);
+        assert_eq!(status(Some(0xC0000100_u32 as i32), None, false), 1);
+        assert_eq!(status(None, Some(9), false), 137);
+        assert_eq!(status(Some(0), None, true), 124);
+        assert_eq!(status(None, None, false), 1);
     }
 }

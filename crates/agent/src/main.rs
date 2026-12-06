@@ -13,6 +13,11 @@
 
 #[cfg(unix)]
 mod account;
+// Built for its tests elsewhere too: what it writes is plain text.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "windows/arguments.rs"]
+mod arguments;
 mod frames;
 #[cfg(unix)]
 mod freeze;

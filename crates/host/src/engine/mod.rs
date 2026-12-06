@@ -194,7 +194,7 @@ pub(crate) fn mounts(shares: &[Share], changed: bool) -> Vec<Mount> {
         .iter()
         .map(|share| Mount {
             tag: share.name.clone(),
-            path: crate::shares::guest_path(&share.name),
+            path: crate::shares::guest_path(GuestOs::Linux, &share.name),
             read_only: share.read_only,
             fresh: false,
         })
@@ -266,10 +266,10 @@ pub(crate) fn prepare(os: GuestOs, cache: &Path, progress: &mut dyn FnMut(u64, O
     }
 }
 
-/// Whether this computer can run Windows machines.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use qemu::end_machine_left_behind;
 
+/// Whether this computer can run Windows machines, and this build has the agent they need.
 pub(crate) fn windows_supported() -> bool {
-    tools::qemu_supported()
+    tools::qemu_supported() && !crate::WINDOWS_AGENT.is_empty()
 }

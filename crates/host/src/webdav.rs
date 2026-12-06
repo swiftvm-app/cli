@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,7 +158,9 @@ impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Failure(match error.kind() {
             io::ErrorKind::NotFound => 404,
-            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => 403,
+            io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ReadOnlyFilesystem
+            | io::ErrorKind::Unsupported => 403,
             io::ErrorKind::AlreadyExists => 405,
             io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
                 409
@@ -442,12 +445,25 @@ impl Inner {
                 return Ok(Response::status(200));
             }
             let path = self.readable(&place)?;
-            if fs::metadata(&path)?.is_dir() {
+            let metadata = fs::metadata(&path)?;
+            if metadata.is_dir() {
                 return Ok(Response::status(200));
             }
-            let file = File::open(&path)?;
-            let size = file.metadata()?.len();
-            (file, size)
+            // Only a file is read. Opening anything else, as a pipe, could wait for ever, and every
+            // other request with it: it isn't opened, and isn't waited for if it took the file's
+            // place meanwhile.
+            if !metadata.is_file() {
+                return Err(Failure(403));
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(Failure(403));
+            }
+            (file, metadata.len())
         };
         let mut response = Response {
             status: 200,
@@ -566,30 +582,55 @@ impl Inner {
         } else {
             self.readable(&source_place)?
         };
-        fs::symlink_metadata(&source)?;
+        let entry = fs::symlink_metadata(&source)?;
+        // What a copy copies is what a link points to.
+        let copied = if moving {
+            entry.clone()
+        } else {
+            fs::metadata(&source)?
+        };
         let target_place = self.place(&destination)?;
         let target = self.writable(&target_place)?;
-        if target == source {
+        if target == source || same_path(&target, &source) {
             return Err(Failure(403));
-        }
-        // Not into itself.
-        if target.starts_with(&source) {
-            return Err(Failure(409));
         }
         if !target.parent().is_some_and(Path::is_dir) {
             return Err(Failure(409));
         }
-        let existed = fs::symlink_metadata(&target).is_ok();
+        let existing = fs::symlink_metadata(&target).ok();
+        // Not into itself, nor onto a folder that it is in, links followed.
+        if target.parent().is_some_and(|folder| is_in(folder, &copied))
+            || existing
+                .as_ref()
+                .is_some_and(|existing| source.parent().is_some_and(|folder| is_in(folder, existing)))
+        {
+            return Err(Failure(409));
+        }
+        // On a file system that ignores case, a name that differs from the source's in case alone
+        // is the source's own: a move renames it, and a copy would be of it onto itself.
+        if existing
+            .as_ref()
+            .is_some_and(|existing| same_entry(&source, &entry, &target, existing))
+        {
+            if !moving {
+                return Err(Failure(403));
+            }
+            fs::rename(&source, &target)?;
+            // Unless they are two links of one file, which a rename leaves as they are.
+            if !held(&source) {
+                return Ok(Response::status(201));
+            }
+        }
+        let existed = existing.is_some();
         if existed {
             if !overwrite {
                 return Err(Failure(412));
             }
-            remove(&target)?;
-        }
-        if moving {
+            replace(&source, &target, moving)?;
+        } else if moving {
             move_or_copy(&source, &target)?;
         } else {
-            copy_into_place(&source, &target)?;
+            copy_into_place(&source, &target, false)?;
         }
         Ok(Response::status(if existed { 204 } else { 201 }))
     }
@@ -639,47 +680,127 @@ fn move_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            copy_into_place(from, to)?;
+            copy_into_place(from, to, true)?;
             remove(from)
         }
         Err(error) => Err(error),
     }
 }
 
-/// Copies `from` to a new name next to `to`, then renames it `to`: a link that is at `to` is
-/// replaced, and not followed out of the folder.
-fn copy_into_place(from: &Path, to: &Path) -> io::Result<()> {
-    static COPIES: AtomicU64 = AtomicU64::new(0);
+/// Moves or copies what is at `from` in place of what is at `to`. That is put aside first, and
+/// removed once something has taken its place, or put back if nothing has: a move or a copy that
+/// fails loses nothing.
+fn replace(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
+    let aside = beside(to, "replaced")?;
+    fs::rename(to, &aside)?;
+    let placed = if moving {
+        move_or_copy(from, to)
+    } else {
+        copy_into_place(from, to, false)
+    };
+    if fs::symlink_metadata(to).is_ok() {
+        _ = remove(&aside);
+    } else {
+        _ = fs::rename(&aside, to);
+    }
+    placed
+}
+
+/// A new name next to `to`, for what is there for a moment.
+fn beside(to: &Path, what: &str) -> io::Result<PathBuf> {
+    static NAMES: AtomicU64 = AtomicU64::new(0);
     let folder = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let partial = folder.join(format!(
-        ".{}-copy-{}-{}",
+    Ok(folder.join(format!(
+        ".{}-{what}-{}-{}",
         proto::NAME,
         std::process::id(),
-        COPIES.fetch_add(1, Ordering::SeqCst)
-    ));
-    let copied = copy_tree(from, &partial).and_then(|()| fs::rename(&partial, to));
+        NAMES.fetch_add(1, Ordering::SeqCst)
+    )))
+}
+
+/// Copies `from` to a new name next to `to`, then renames it `to`: a link that is at `to` is
+/// replaced, and not followed out of the folder. With `moving`, as a move between two file
+/// systems does it: see `copy_tree`.
+fn copy_into_place(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
+    let partial = beside(to, "copy")?;
+    let copied = copy_tree(from, &partial, moving).and_then(|()| fs::rename(&partial, to));
     if copied.is_err() {
         _ = remove(&partial);
     }
     copied
 }
 
-/// Copies a file, or a folder with what is in it. Links in it aren't copied: they could point
-/// out of the folder.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(from)?;
+/// Copies a file, or a folder with what is in it. A copy of a link is one of what it points to,
+/// which `readable` has seen is in the folder. Links in a folder aren't followed: they could
+/// point out of the folder. A copy leaves them out, and a move makes them again, as they are, for
+/// a link is followed only where it is read. Neither copies a pipe or a device: a copy leaves
+/// those in a folder out, and a move refuses them, before anything is removed.
+fn copy_tree(from: &Path, to: &Path, moving: bool) -> io::Result<()> {
+    let metadata = if moving {
+        fs::symlink_metadata(from)?
+    } else {
+        fs::metadata(from)?
+    };
+    copy_entry(from, to, &metadata, moving)
+}
+
+fn copy_entry(from: &Path, to: &Path, metadata: &fs::Metadata, moving: bool) -> io::Result<()> {
     if metadata.is_dir() {
         fs::create_dir(to)?;
         for child in fs::read_dir(from)? {
             let child = child?;
-            copy_tree(&child.path(), &to.join(child.file_name()))?;
+            let path = child.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !moving && !metadata.is_dir() && !metadata.is_file() {
+                continue;
+            }
+            copy_entry(&path, &to.join(child.file_name()), &metadata, moving)?;
         }
         Ok(())
     } else if metadata.is_file() {
         fs::copy(from, to).map(drop)
+    } else if metadata.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)
     } else {
-        Ok(())
+        Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+/// Whether `path`, or a folder that it is in, links followed, is the file of `metadata`. The path
+/// is resolved first: a link's own folders aren't those of what it points to.
+fn is_in(path: &Path, metadata: &fs::Metadata) -> bool {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    resolved
+        .ancestors()
+        .chain(path.ancestors())
+        .any(|folder| fs::metadata(folder).is_ok_and(|folder| same_file(&folder, metadata)))
+}
+
+fn same_file(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    one.dev() == other.dev() && one.ino() == other.ino()
+}
+
+/// Whether `one` and `other` are one name in one folder, links followed.
+fn same_path(one: &Path, other: &Path) -> bool {
+    one.file_name() == other.file_name()
+        && one.parent().zip(other.parent()).is_some_and(|(one, other)| {
+            fs::metadata(one).is_ok_and(|one| fs::metadata(other).is_ok_and(|other| same_file(&one, &other)))
+        })
+}
+
+/// Whether `from` and `to` are one entry by two names, as on a file system that ignores case: the
+/// same file, under a name that its folder doesn't hold as it is. Two links of one file are two
+/// entries, each in its folder by its own name.
+fn same_entry(from: &Path, of: &fs::Metadata, to: &Path, metadata: &fs::Metadata) -> bool {
+    same_file(of, metadata) && !(held(from) && held(to))
+}
+
+/// Whether the folder of `path` holds its name as it is.
+fn held(path: &Path) -> bool {
+    path.parent().zip(path.file_name()).is_some_and(|(folder, name)| {
+        fs::read_dir(folder)
+            .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == name)))
+    })
 }
 
 /// Removes a file, a link or a folder with what is in it. A link is removed, not followed.
@@ -709,7 +830,15 @@ fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>)
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .map(|name| decode(name).unwrap_or_default());
+        .map(|name| decode(name).unwrap_or_default())
+        .unwrap_or_default();
+    // XML can't hold every name that a file may have, which isn't shown then: the href, which is
+    // encoded, still says it.
+    let name = if xml_can_hold(&name) {
+        format!("<D:displayname>{}</D:displayname>", xml(&name))
+    } else {
+        String::new()
+    };
     let kind = if folder {
         "<D:resourcetype><D:collection/></D:resourcetype>".to_string()
     } else {
@@ -718,9 +847,8 @@ fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>)
         )
     };
     format!(
-        "<D:response><D:href>{}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname>{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{name}{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml(href),
-        xml(&name.unwrap_or_default()),
         iso_date(seconds),
         http_date(seconds),
     )
@@ -1007,6 +1135,12 @@ fn encode(name: &str) -> String {
         }
     }
     encoded
+}
+
+/// Whether XML can hold `text`, which it can't with most control characters.
+fn xml_can_hold(text: &str) -> bool {
+    text.chars()
+        .all(|character| matches!(character, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..))
 }
 
 fn xml(text: &str) -> String {
@@ -1421,7 +1555,7 @@ mod tests {
         )
         .unwrap();
         // As a move between two file systems does it.
-        copy_into_place(&from, &fixture.root.join("writable/file")).unwrap();
+        copy_into_place(&from, &fixture.root.join("writable/file"), true).unwrap();
         assert_eq!(
             fs::read(fixture.root.join("outside/secret.txt")).unwrap(),
             b"secret"
@@ -1433,9 +1567,9 @@ mod tests {
         );
         assert_eq!(fs::read(fixture.root.join("writable/file")).unwrap(), b"new");
         // A folder in place of a link to one.
-        copy_into_place(&fixture.root.join("writable/sub"), &link).unwrap_err();
+        copy_into_place(&fixture.root.join("writable/sub"), &link, false).unwrap_err();
         fs::remove_file(&link).unwrap();
-        copy_into_place(&fixture.root.join("writable/sub"), &link).unwrap();
+        copy_into_place(&fixture.root.join("writable/sub"), &link, false).unwrap();
         assert!(link.is_dir() && fixture.root.join("outside/secret.txt").exists());
         // Nothing is left half copied.
         let names: Vec<_> = fs::read_dir(fixture.root.join("writable"))
@@ -1447,6 +1581,274 @@ mod tests {
             names.iter().all(|name| !name.to_string_lossy().starts_with('.')),
             "{names:?}"
         );
+    }
+
+    /// The names in the folder at `path`, as it holds them.
+    fn names(path: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn make_pipe(path: &Path) {
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+    }
+
+    #[test]
+    fn a_name_that_differs_in_case_alone_is_renamed() {
+        let fixture = fixture("case");
+        let destination = |path: &str| format!("Destination: {}{path}\r\n", fixture.prefix());
+        // On a file system that ignores case, the destination is the source by another name: it is
+        // renamed, and not removed as something in the way.
+        let (status, ..) = fixture.request(
+            "MOVE",
+            "/My%20Files/hello.txt",
+            &format!("{}Overwrite: T\r\n", destination("/My%20Files/HELLO.txt")),
+            b"",
+        );
+        assert_eq!(status, 201);
+        let names = names(&fixture.root.join("writable"));
+        assert!(
+            names.contains(&"HELLO.txt".into()) && !names.contains(&"hello.txt".into()),
+            "{names:?}"
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("writable/HELLO.txt")).unwrap(),
+            b"hello, world"
+        );
+        // A copy onto itself is refused, and one onto another name made.
+        let (status, ..) = fixture.request(
+            "COPY",
+            "/My%20Files/HELLO.txt",
+            &destination("/My%20Files/hello.txt"),
+            b"",
+        );
+        assert!(matches!(status, 403 | 201), "{status}");
+        assert_eq!(
+            fs::read(fixture.root.join("writable/HELLO.txt")).unwrap(),
+            b"hello, world"
+        );
+        // A folder, even where it may not be replaced.
+        fs::write(fixture.root.join("writable/sub/kept.txt"), b"kept").unwrap();
+        let (status, ..) = fixture.request(
+            "MOVE",
+            "/My%20Files/sub",
+            &format!("{}Overwrite: F\r\n", destination("/My%20Files/SUB")),
+            b"",
+        );
+        assert_eq!(status, 201);
+        assert_eq!(
+            fs::read(fixture.root.join("writable/SUB/kept.txt")).unwrap(),
+            b"kept"
+        );
+        // Two links of one file are two entries: the one moved replaces the other.
+        fs::hard_link(
+            fixture.root.join("writable/HELLO.txt"),
+            fixture.root.join("writable/linked.txt"),
+        )
+        .unwrap();
+        let (status, ..) = fixture.request(
+            "MOVE",
+            "/My%20Files/linked.txt",
+            &destination("/My%20Files/HELLO.txt"),
+            b"",
+        );
+        assert_eq!(status, 204);
+        assert!(!fixture.root.join("writable/linked.txt").exists());
+        assert_eq!(
+            fs::read(fixture.root.join("writable/HELLO.txt")).unwrap(),
+            b"hello, world"
+        );
+        // Even when the name differs in case alone, which a rename alone would leave as it is.
+        fs::hard_link(
+            fixture.root.join("writable/HELLO.txt"),
+            fixture.root.join("writable/linked.txt"),
+        )
+        .unwrap();
+        let (status, ..) = fixture.request(
+            "MOVE",
+            "/My%20Files/linked.txt",
+            &destination("/My%20Files/hello.txt"),
+            b"",
+        );
+        assert!(matches!(status, 201 | 204), "{status}");
+        assert!(!fixture.root.join("writable/linked.txt").exists());
+        assert_eq!(
+            fs::read(fixture.root.join("writable/hello.txt")).unwrap(),
+            b"hello, world"
+        );
+        // So is one name in a folder that a link leads to as well.
+        std::os::unix::fs::symlink(
+            fixture.root.join("writable/SUB"),
+            fixture.root.join("writable/to-sub"),
+        )
+        .unwrap();
+        let (status, ..) = fixture.request(
+            "MOVE",
+            "/My%20Files/to-sub/kept.txt",
+            &destination("/My%20Files/SUB/kept.txt"),
+            b"",
+        );
+        assert_eq!(status, 403);
+        assert!(fixture.root.join("writable/SUB/kept.txt").exists());
+    }
+
+    #[test]
+    fn nothing_is_moved_onto_a_folder_that_it_is_in() {
+        let fixture = fixture("ancestor");
+        fs::create_dir(fixture.root.join("writable/sub/inner")).unwrap();
+        fs::write(fixture.root.join("writable/sub/inner/a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink(
+            fixture.root.join("writable/sub"),
+            fixture.root.join("writable/to-sub"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            fixture.root.join("writable/sub/inner"),
+            fixture.root.join("writable/to-inner"),
+        )
+        .unwrap();
+        for (method, path, destination) in [
+            ("MOVE", "/My%20Files/sub/inner", "/My%20Files/sub"),
+            ("COPY", "/My%20Files/sub/inner", "/My%20Files/sub"),
+            ("MOVE", "/My%20Files/to-sub/inner", "/My%20Files/sub"),
+            ("MOVE", "/My%20Files/sub/inner/a.txt", "/My%20Files/sub"),
+            // Nor into itself, through a link.
+            ("COPY", "/My%20Files/sub", "/My%20Files/to-sub/inner/copy"),
+            // Nor through a link to a folder inside it.
+            ("COPY", "/My%20Files/sub", "/My%20Files/to-inner/copy"),
+            ("MOVE", "/My%20Files/sub", "/My%20Files/to-inner/copy"),
+        ] {
+            let (status, ..) = fixture.request(
+                method,
+                path,
+                &format!("Destination: {}{destination}\r\n", fixture.prefix()),
+                b"",
+            );
+            assert_eq!(status, 409, "{method} {path} {destination}");
+            assert_eq!(
+                fs::read(fixture.root.join("writable/sub/inner/a.txt")).unwrap(),
+                b"a"
+            );
+        }
+        assert_eq!(names(&fixture.root.join("writable/sub/inner")), ["a.txt"]);
+    }
+
+    #[test]
+    fn pipes_are_neither_read_nor_copied() {
+        let fixture = fixture("pipe");
+        make_pipe(&fixture.root.join("writable/pipe"));
+        // Reading one would wait for ever, and every other request with it.
+        for method in ["GET", "HEAD"] {
+            let (status, ..) = fixture.request(method, "/My%20Files/pipe", "", b"");
+            assert_eq!(status, 403, "{method}");
+        }
+        let (status, ..) = fixture.request(
+            "COPY",
+            "/My%20Files/pipe",
+            &format!("Destination: {}/My%20Files/hello.txt\r\n", fixture.prefix()),
+            b"",
+        );
+        assert_eq!(status, 403);
+        assert_eq!(
+            fs::read(fixture.root.join("writable/hello.txt")).unwrap(),
+            b"hello, world"
+        );
+        // A copy of a folder leaves it out.
+        fs::rename(
+            fixture.root.join("writable/pipe"),
+            fixture.root.join("writable/sub/pipe"),
+        )
+        .unwrap();
+        let (status, ..) = fixture.request(
+            "COPY",
+            "/My%20Files/sub",
+            &format!("Destination: {}/My%20Files/copy\r\n", fixture.prefix()),
+            b"",
+        );
+        assert_eq!(status, 201);
+        assert!(names(&fixture.root.join("writable/copy")).is_empty());
+        let (status, ..) = fixture.request("PROPFIND", "/My%20Files/", "Depth: 1\r\n", b"");
+        assert_eq!(status, 207);
+    }
+
+    #[test]
+    fn a_link_is_copied_as_what_it_points_to() {
+        let fixture = fixture("copylink");
+        fs::write(fixture.root.join("writable/target.txt"), b"precious").unwrap();
+        let (status, ..) = fixture.request(
+            "COPY",
+            "/My%20Files/inside",
+            &format!("Destination: {}/My%20Files/target.txt\r\n", fixture.prefix()),
+            b"",
+        );
+        assert_eq!(status, 204);
+        let target = fixture.root.join("writable/target.txt");
+        assert!(!fs::symlink_metadata(&target).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"hello, world");
+        // What is replaced stays if nothing takes its place.
+        fs::write(&target, b"precious").unwrap();
+        replace(&fixture.root.join("writable/missing"), &target, false).unwrap_err();
+        replace(&fixture.root.join("writable/missing"), &target, true).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"precious");
+        replace(&fixture.root.join("writable/sub"), &target, false).unwrap();
+        assert!(target.is_dir() && fixture.root.join("writable/sub").is_dir());
+        assert_eq!(
+            names(&fixture.root.join("writable")),
+            ["escape", "hello.txt", "inside", "sub", "target.txt"]
+        );
+    }
+
+    #[test]
+    fn a_move_between_file_systems_keeps_links_and_refuses_what_it_cannot_make() {
+        let fixture = fixture("crossmove");
+        let (from, to) = (
+            fixture.root.join("writable/sub"),
+            fixture.root.join("readonly/moved"),
+        );
+        fs::write(from.join("a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink("a.txt", from.join("link")).unwrap();
+        std::os::unix::fs::symlink(fixture.root.join("outside"), from.join("out")).unwrap();
+        make_pipe(&from.join("pipe"));
+        // As a move between two file systems does it.
+        copy_into_place(&from, &to, true).unwrap_err();
+        assert!(!to.exists());
+        assert_eq!(names(&from), ["a.txt", "link", "out", "pipe"]);
+        assert_eq!(names(&fixture.root.join("readonly")), ["kept.txt"]);
+        fs::remove_file(from.join("pipe")).unwrap();
+        copy_into_place(&from, &to, true).unwrap();
+        assert_eq!(names(&to), ["a.txt", "link", "out"]);
+        assert_eq!(fs::read_link(to.join("link")).unwrap(), Path::new("a.txt"));
+        assert_eq!(
+            fs::read_link(to.join("out")).unwrap(),
+            fixture.root.join("outside")
+        );
+        // A link that is moved stays one.
+        copy_into_place(&from.join("link"), &fixture.root.join("readonly/link"), true).unwrap();
+        assert!(
+            fs::symlink_metadata(fixture.root.join("readonly/link"))
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn names_that_xml_cannot_hold_are_listed_without_them() {
+        let fixture = fixture("names");
+        fs::write(fixture.root.join("writable/a\u{1}b"), b"").unwrap();
+        let (status, _, body) = fixture.request("PROPFIND", "/My%20Files/", "Depth: 1\r\n", b"");
+        assert_eq!(status, 207);
+        let body = String::from_utf8(body).unwrap();
+        assert!(!body.contains('\u{1}'), "{body}");
+        assert!(body.contains("/My%20Files/a%01b</D:href>"));
+        assert!(body.contains("<D:displayname>hello.txt</D:displayname>"));
+        // Nor these, which some file systems take.
+        assert!(xml_can_hold("tab\tand ü 🎉") && !xml_can_hold("\u{1b}") && !xml_can_hold("\u{FFFF}"));
     }
 
     #[test]

@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 use crate::Stream;
+use crate::arguments::{check_batch, is_batch, quote};
 use crate::frames::{LOOK_UP, OUTPUT_GRACE, Sender, feed, finish, pass_on};
 use crate::windows::{text, wide};
 
@@ -333,35 +334,6 @@ fn find_program(program: &str, variables: &[String], directory: &Path) -> Option
         .find_map(|folder| with_extensions(Path::new(folder).join(program)))
 }
 
-/// `argument` as the C runtime and CommandLineToArgvW read it back from a command line.
-fn quote(argument: &str, line: &mut String) {
-    if !argument.is_empty() && !argument.contains([' ', '\t', '\n', '\x0b', '"']) {
-        line.push_str(argument);
-        return;
-    }
-    line.push('"');
-    let mut backslashes = 0;
-    for character in argument.chars() {
-        match character {
-            '\\' => backslashes += 1,
-            '"' => {
-                // Each backslash before a quote is doubled, and the quote is escaped.
-                line.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                line.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                line.extend(std::iter::repeat_n('\\', backslashes));
-                line.push(character);
-                backslashes = 0;
-            }
-        }
-    }
-    // Before the closing quote, which they would otherwise escape.
-    line.extend(std::iter::repeat_n('\\', backslashes * 2));
-    line.push('"');
-}
-
 fn command_line(arguments: &[String]) -> Result<Vec<u16>, Error> {
     if arguments.iter().any(|argument| argument.contains('\0')) {
         return Err(Error::new(
@@ -426,7 +398,12 @@ fn start(exec: &Exec, session: &Session) -> Result<Child, Error> {
         ));
     }
     let variables = environment(&session.token, &exec.environment)?;
-    let program = find_program(&exec.arguments[0], &variables, &directory).map(wide);
+    let program = find_program(&exec.arguments[0], &variables, &directory);
+    // Windows runs a batch file with cmd.exe, which reads its arguments.
+    if is_batch(program.as_deref().unwrap_or(Path::new(&exec.arguments[0]))) {
+        check_batch(&exec.arguments)?;
+    }
+    let program = program.map(wide);
     let environment = environment_block(&variables);
     let mut line = command_line(&exec.arguments)?;
     let directory = wide(&directory);
@@ -698,25 +675,5 @@ mod tests {
         assert_eq!(variable_value(&variables, "PATH"), Some("C:\\a;C:\\b"));
         assert_eq!(variable_value(&variables, "empty"), Some(""));
         assert_eq!(variable_value(&variables, "missing"), None);
-    }
-
-    #[test]
-    fn arguments_are_quoted_as_windows_reads_them() {
-        let line = |arguments: &[&str]| {
-            let mut line = String::new();
-            for argument in arguments {
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                quote(argument, &mut line);
-            }
-            line
-        };
-        assert_eq!(line(&["cmd", "/c", "dir"]), "cmd /c dir");
-        assert_eq!(line(&["a b", ""]), "\"a b\" \"\"");
-        assert_eq!(line(&["say \"hi\""]), r#""say \"hi\"""#);
-        assert_eq!(line(&[r"C:\a dir\"]), r#""C:\a dir\\""#);
-        assert_eq!(line(&[r#"a\"b"#]), r#""a\\\"b""#);
-        assert_eq!(line(&[r"C:\plain\path"]), r"C:\plain\path");
     }
 }

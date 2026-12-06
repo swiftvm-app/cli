@@ -25,18 +25,18 @@ impl Host {
         options: CreateOptions,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Machine> {
-        if !engine::windows_supported() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Windows machines need a Mac with Apple silicon, or Linux.",
-            ));
-        }
         if crate::WINDOWS_AGENT.is_empty() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
                     "This build of {NAME} has no agent for Windows guests: it was built without zig, which builds it."
                 ),
+            ));
+        }
+        if !engine::windows_supported() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Windows machines need a Mac with Apple silicon, or Linux.",
             ));
         }
         let invalid = |message: String| Error::new(ErrorCode::InvalidArgument, message);

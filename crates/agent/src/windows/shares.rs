@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use proto::agent::Mount;
-use proto::{Error, ErrorCode, NAME};
+use proto::{Error, ErrorCode};
 
 /// How long a mapping that was kept from before is tried again for, as Windows starts.
 const RESTORING: Duration = Duration::from_secs(180);
@@ -25,16 +25,15 @@ static CHANGING: Mutex<()> = Mutex::new(());
 /// Counts what the host asked for, so that restoring gives way to it.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
-/// Where what the host asked for last is kept.
-fn saved() -> PathBuf {
-    let data =
-        std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    data.join(NAME).join("shares.json")
+/// Where what the host asked for last is kept: by this program, in Program Files, which only
+/// administrators and SYSTEM may change. What is kept there SYSTEM maps as Windows starts.
+fn saved() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("shares.json"))
 }
 
 /// What the host asked for last, if it was kept.
 fn kept() -> Option<Mount> {
-    let bytes = std::fs::read(saved()).ok()?;
+    let bytes = std::fs::read(saved()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -112,7 +111,9 @@ pub fn mount(mounts: &[Mount]) -> Result<(), Error> {
         if let Some((_, drive)) = kept().and_then(|mount| parse(&mount)) {
             unmap(&drive);
         }
-        _ = std::fs::remove_file(saved());
+        if let Some(path) = saved() {
+            _ = std::fs::remove_file(path);
+        }
         return Ok(());
     };
     let (location, drive) = parse(mount).ok_or_else(|| {
@@ -125,11 +126,9 @@ pub fn mount(mounts: &[Mount]) -> Result<(), Error> {
     // already, to the same place, stays as it is, and so do the files open on it.
     let same = kept().and_then(|kept| parse(&kept)) == Some((location.clone(), drive.clone()));
     // Kept first: a Windows that starts again maps this, whether it was mapped now or not.
-    let path = saved();
-    if let Some(folder) = path.parent() {
-        _ = std::fs::create_dir_all(folder);
+    if let Some(path) = saved() {
+        _ = std::fs::write(path, serde_json::to_vec(mount).expect("plain data"));
     }
-    _ = std::fs::write(&path, serde_json::to_vec(mount).expect("plain data"));
     if same && mapped(&drive) {
         return Ok(());
     }

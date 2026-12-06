@@ -1,11 +1,12 @@
-//! Folders of this computer that a guest sees in `/mnt/shared`, read and written in place.
+//! Folders of this computer that a guest sees, read and written in place: in `/mnt/shared` on
+//! Linux, `/Volumes/My Shared Files` on macOS and drive `Z:` on Windows.
 
 use std::path::{Path, PathBuf};
 
-use proto::agent::SHARED;
+use proto::agent::{SHARED, WINDOWS_SHARED};
 use serde::{Deserialize, Serialize};
 
-use crate::store::Share;
+use crate::store::{GuestOs, Share};
 use crate::{Context, Error, ErrorCode, Result};
 
 /// The longest a share's name is: it is the tag of a virtio-fs device on Linux, which has room
@@ -15,7 +16,7 @@ const LONGEST_NAME: usize = 36;
 /// A share as the command shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareInfo {
-    /// The folder's name in the guest's `/mnt/shared`.
+    /// The folder's name in the guest's folder of shares ([`guest_path`]).
     pub name: String,
     /// The folder on this computer.
     pub path: PathBuf,
@@ -41,9 +42,16 @@ impl ShareInfo {
     }
 }
 
-/// Where the guest sees a share called `name`.
-pub fn guest_path(name: &str) -> String {
-    format!("{SHARED}/{name}")
+/// Where macOS mounts the shares by itself.
+const MAC_SHARED: &str = "/Volumes/My Shared Files";
+
+/// Where a guest of `os` sees a share called `name`.
+pub fn guest_path(os: GuestOs, name: &str) -> String {
+    match os {
+        GuestOs::Linux => format!("{SHARED}/{name}"),
+        GuestOs::Macos => format!("{MAC_SHARED}/{name}"),
+        GuestOs::Windows => format!("{WINDOWS_SHARED}\\{name}"),
+    }
 }
 
 /// What is wrong with `name` as a share's name.
@@ -148,6 +156,16 @@ mod tests {
         assert_eq!(default_name(Path::new("/home/a/héllo")), "h-llo");
         assert_eq!(default_name(Path::new("/")), "shared");
         assert_eq!(default_name(Path::new(&format!("/{}", "a".repeat(50)))).len(), 36);
+    }
+
+    #[test]
+    fn each_system_sees_shares_in_its_own_place() {
+        assert_eq!(guest_path(GuestOs::Linux, "Projects"), "/mnt/shared/Projects");
+        assert_eq!(
+            guest_path(GuestOs::Macos, "Projects"),
+            "/Volumes/My Shared Files/Projects"
+        );
+        assert_eq!(guest_path(GuestOs::Windows, "Projects"), "Z:\\Projects");
     }
 
     #[test]

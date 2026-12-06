@@ -81,8 +81,8 @@ pub struct CreateOptions {
     pub scripts: Vec<String>,
     /// Lets the guest run virtual machines of its own. Not every computer can.
     pub nested: bool,
-    /// Folders of this computer that the guest sees in `/mnt/shared`, each under its last part's
-    /// name.
+    /// Folders of this computer that the guest sees in `/mnt/shared` on Linux, `/Volumes/My Shared Files` on macOS and `Z:` on Windows, each under
+    /// its last part's name.
     pub shares: Vec<PathBuf>,
 }
 
@@ -163,7 +163,7 @@ pub struct Machine {
     pub created: u64,
     /// Whether the guest can run virtual machines of its own.
     pub nested: bool,
-    /// The folders of this computer that the guest sees in `/mnt/shared`.
+    /// The folders of this computer that the guest sees, as [`shared_path`](crate::shared_path) says.
     pub shares: Vec<ShareInfo>,
 }
 
@@ -956,8 +956,9 @@ impl Host {
         Ok(())
     }
 
-    /// Shares the folder at `folder` with the machine, as `/mnt/shared/<name>` in the guest: as
-    /// `share_name`, or under the folder's last part. A running machine gets it at once.
+    /// Shares the folder at `folder` with the machine, as `<name>` in the guest's folder of shares
+    /// ([`crate::shared_path`]): as `share_name`, or under the folder's last part. A running
+    /// machine gets it at once.
     pub fn share(
         &self,
         name: &str,
@@ -1117,7 +1118,16 @@ impl Host {
             }
             Ok(())
         };
-        taken_already(&Config::load(&directory)?)?;
+        let config = Config::load(&directory)?;
+        taken_already(&config)?;
+        // A snapshot of a blank disk, which the discs that install Windows on it are gone from
+        // once they have, would be one that the machine can't start from.
+        if config.install.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Windows is still being installed. Wait until it is before taking a snapshot.",
+            ));
+        }
         let held = self.hold_stopped(name)?;
         if held.config.os == GuestOs::Macos {
             let result = self
@@ -2185,6 +2195,26 @@ mod tests {
         assert_eq!(host.revert("m", "third").unwrap_err().code, ErrorCode::NotFound);
         host.delete_snapshot("m", "second").unwrap();
         assert_eq!(host.snapshots("m").unwrap().len(), 1);
+
+        // Not while Windows installs itself: going back to it would leave a blank disk.
+        let directory = host.store.directory("m");
+        let installing = |install: Option<store::Install>| {
+            Config::update(&directory, |config| {
+                config.install = install;
+                Ok(())
+            })
+            .unwrap();
+        };
+        installing(Some(store::Install {
+            iso: "/isos/Win11.iso".into(),
+            drivers: "/cache/virtio-win.iso".into(),
+        }));
+        assert_eq!(
+            host.snapshot("m", "installing").unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        installing(None);
+        host.snapshot("m", "installed").unwrap();
         std::fs::remove_dir_all(host.store.root()).unwrap();
     }
 }

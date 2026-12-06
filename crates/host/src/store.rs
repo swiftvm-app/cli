@@ -80,7 +80,8 @@ pub struct Config {
     /// Whether the guest can run virtual machines of its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested: bool,
-    /// Folders of this computer that the guest sees in `/mnt/shared`. Names are unique.
+    /// Folders of this computer that the guest sees in `/mnt/shared` on Linux, `/Volumes/My Shared Files` on macOS and `Z:` on Windows. Names are
+    /// unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<Share>,
     /// What a Windows machine installs itself from, until its agent first answers.
@@ -98,7 +99,7 @@ pub struct Install {
     pub drivers: PathBuf,
 }
 
-/// A folder of this computer that the guest sees in `/mnt/shared/<name>`.
+/// A folder of this computer that the guest sees under `<name>` in its shared folders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     pub name: String,

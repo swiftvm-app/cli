@@ -12,7 +12,7 @@ svm <command> [arguments] --json
 |---|---|
 | Standard output | One JSON document on one line: the result, or an error. `watch` and `forward` are the exceptions below |
 | Standard error | Progress, one JSON object per line, from the commands that report it. Nothing else, except from `console` and `ssh`, which connect a terminal |
-| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. `exec` ends as a shell would: the command's status, 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
+| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. `exec` ends as a shell would: the command's status (1 for a Windows status that is a non-zero multiple of 256), 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
 
 `--json` can go anywhere before `--`. What follows `--` belongs to the guest command.
 
@@ -54,7 +54,7 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 
 | `progress` | Fields | Step |
 |---|---|---|
-| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading |
+| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading. `create windows` reports the virtio-win drivers and then OpenSSH, the first time, each counting from 0 |
 | `downloading-engine` | `received`, `total` | The engine and its firmware, the first time: cloud-hypervisor on Linux, and QEMU for Windows guests on either system |
 | `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
@@ -159,7 +159,7 @@ What the agent in a running guest reports:
 | `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
-| `create windows --iso <file> [--edition <name>]` | `{"machine": Machine}`. Reports progress while QEMU and the drivers download. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
+| `create windows --iso <file> [--edition <name>]` | `{"machine": Machine}`. Reports progress while QEMU, the virtio-win drivers and OpenSSH download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
 | `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
 | `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
@@ -169,7 +169,7 @@ What the agent in a running guest reports:
 | `wait <machine>` | `{"guest": Guest}`. Reports progress |
 | `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream |
 | `cp <from> <to>` | `{"copied": {"from": "...", "to": "..."}}` |
-| `snapshot <machine> <name>` | `{"snapshot": Snapshot}` |
+| `snapshot <machine> <name>` | `{"snapshot": Snapshot}`. `invalid-argument` while Windows is still being installed |
 | `snapshots <machine>` | `{"snapshots": [Snapshot]}` |
 | `revert <machine> <name>` | `{"machine": Machine, "reverted": "<name>"}` |
 | `delete-snapshot <machine> <name>` | `{"machine": Machine, "deleted": "<name>"}` |

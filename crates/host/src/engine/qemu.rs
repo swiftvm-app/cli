@@ -10,7 +10,8 @@
 //! for a key before it starts. Keys are pressed for it.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -31,6 +32,14 @@ use crate::{Context, Error, ErrorCode, Result};
 const LIMIT: Duration = Duration::from_secs(60);
 /// How long a port of the guest gets to answer.
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+/// How long QEMU gets to take what is written to the agent's port. It doesn't while nothing in
+/// the guest reads the port, as while Windows restarts.
+const AGENT_WRITE_LIMIT: Duration = Duration::from_secs(5);
+/// What the agent's port holds of what QEMU hasn't read: the mux's first write, and the hellos
+/// of the better part of an hour.
+const AGENT_BUFFER: libc::c_int = 256 * 1024;
+/// How long to wait before connecting to the agent's port again, after that failed.
+const AGENT_RETRY: Duration = Duration::from_secs(1);
 /// How long keys are pressed for the installation disc's boot loader, from the start.
 const KEYS_FOR: Duration = Duration::from_secs(40);
 const KEY_INTERVAL: Duration = Duration::from_millis(400);
@@ -107,8 +116,9 @@ fn nbd_socket(url: &str) -> Result<(String, PathBuf)> {
 }
 
 /// A USB CD drive with the disc at `path` in it. A CD drive, rather than a USB disk, so that the
-/// machine's only disk is its own, which the installation takes as disk 0.
-fn usb_disc(arguments: &mut Vec<String>, name: &str, path: &Path) -> Result<()> {
+/// machine's only disk is its own, which the installation takes as disk 0. The firmware boots
+/// only from the drives that have a `boot_index`, in its order, and doesn't even look at others.
+fn usb_disc(arguments: &mut Vec<String>, name: &str, path: &Path, boot_index: Option<u32>) -> Result<()> {
     arguments.push("-blockdev".into());
     arguments.push(
         json!({
@@ -122,7 +132,11 @@ fn usb_disc(arguments: &mut Vec<String>, name: &str, path: &Path) -> Result<()> 
     arguments.push("-device".into());
     arguments.push(format!("usb-bot,bus=usb.0,id={name}-drive"));
     arguments.push("-device".into());
-    arguments.push(format!("scsi-cd,bus={name}-drive.0,drive={name}"));
+    let mut device = format!("scsi-cd,bus={name}-drive.0,drive={name}");
+    if let Some(index) = boot_index {
+        device.push_str(&format!(",bootindex={index}"));
+    }
+    arguments.push(device);
     Ok(())
 }
 
@@ -197,11 +211,13 @@ pub(crate) fn arguments(spec: &Spec, qemu: &Qemu, layout: &Layout) -> Result<Vec
     arguments.push(format!("nvme,drive=disk,serial={serial},bootindex=0"));
 
     if let Some(install) = &spec.install {
-        usb_disc(&mut arguments, "windows", &install.iso)?;
-        usb_disc(&mut arguments, "drivers", &install.drivers)?;
+        // After the disk, which has nothing to boot until the setup has copied Windows to it,
+        // and then boots it from the setup's first restart on.
+        usb_disc(&mut arguments, "windows", &install.iso, Some(1))?;
+        usb_disc(&mut arguments, "drivers", &install.drivers, None)?;
     }
     if let Some(seed) = &spec.seed {
-        usb_disc(&mut arguments, "seed", seed)?;
+        usb_disc(&mut arguments, "seed", seed, None)?;
     }
 
     arguments.extend([
@@ -315,6 +331,82 @@ struct Inner {
     mux: Mutex<Option<Mux<UnixStream>>>,
     /// The shared folders, which the guest maps as a drive.
     folders: crate::webdav::Server,
+}
+
+impl Inner {
+    /// Waits for QEMU to listen on `socket`, and connects to it.
+    fn connect_when_listening(&self, socket: &Path) -> Result<UnixStream> {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let ended = self.state.lock().unwrap().ended;
+            if !ended && let Ok(stream) = UnixStream::connect(socket) {
+                return Ok(stream);
+            }
+            if ended {
+                std::thread::sleep(Duration::from_millis(50));
+                return Err(failed(match last_line(&self.said.lock().unwrap()) {
+                    Some(line) => format!("QEMU ended at once: {line}"),
+                    None => "QEMU ended at once, and didn't say why.".into(),
+                }));
+            }
+            if Instant::now() > deadline {
+                return Err(failed("QEMU didn't start listening in time."));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Runs the connections to the guest's agent over `agent`, a connection to QEMU's end of
+    /// its port. A write that QEMU doesn't take in time ends them all, rather than holding up
+    /// the others until the guest reads again: they start over on a new connection, whose
+    /// session the guest's agent meets as that of a new start of this side.
+    fn run_agent(self: &Arc<Self>, agent: UnixStream) -> Result<()> {
+        agent
+            .set_write_timeout(Some(AGENT_WRITE_LIMIT))
+            .context("use the agent's port")?;
+        // A Mac buffers 8 KiB on a Unix socket. Each side's mux starts by writing more than that,
+        // and QEMU reads nothing while Windows starts, so with the default every start of the
+        // agent's connection would end in the write limit.
+        let size: libc::c_int = AGENT_BUFFER;
+        // SAFETY: `size` outlives the call, and the length passed is its own.
+        let set = unsafe {
+            libc::setsockopt(
+                agent.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const size).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error()).context("use the agent's port");
+        }
+        let reading = agent.try_clone().context("use the agent's port")?;
+        let ending = agent.try_clone().context("use the agent's port")?;
+        let mux = Mux::start(reading, agent, None);
+        *self.mux.lock().unwrap() = Some(mux.clone());
+        let inner = self.clone();
+        std::thread::spawn(move || {
+            mux.wait_ended();
+            // QEMU takes another connection once this one is gone, and drops what it hadn't
+            // read of it.
+            _ = ending.shutdown(Shutdown::Both);
+            // Until QEMU ends: a machine whose agent can't be reached again is of no use.
+            while !inner.state.lock().unwrap().ended {
+                match inner
+                    .connect_when_listening(&inner.agent)
+                    .and_then(|agent| inner.run_agent(agent))
+                {
+                    Ok(()) => return,
+                    Err(error) => {
+                        crate::process::log(&format!("Can't reach the guest's agent again yet: {error}"));
+                        std::thread::sleep(AGENT_RETRY);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -464,27 +556,6 @@ impl Machine {
         })
     }
 
-    /// Waits for QEMU to listen on `socket`, and connects to it.
-    fn connect_when_listening(&self, socket: &Path) -> Result<UnixStream> {
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            if let Ok(stream) = UnixStream::connect(socket) {
-                return Ok(stream);
-            }
-            if self.inner.state.lock().unwrap().ended {
-                std::thread::sleep(Duration::from_millis(50));
-                return Err(failed(match last_line(&self.inner.said.lock().unwrap()) {
-                    Some(line) => format!("QEMU ended at once: {line}"),
-                    None => "QEMU ended at once, and didn't say why.".into(),
-                }));
-            }
-            if Instant::now() > deadline {
-                return Err(failed("QEMU didn't start listening in time."));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     fn qmp(&self) -> Result<Qmp> {
         Qmp::connect(&self.inner.qmp)
     }
@@ -537,11 +608,9 @@ impl Engine for Machine {
         }
         let started = (|| {
             // QMP, once it listens, says that QEMU is up.
-            drop(self.connect_when_listening(&self.inner.qmp)?);
-            let agent = self.connect_when_listening(&self.inner.agent)?;
-            let reading = agent.try_clone().context("use the agent's port")?;
-            *self.inner.mux.lock().unwrap() = Some(Mux::start(reading, agent, None));
-            Ok(())
+            drop(self.inner.connect_when_listening(&self.inner.qmp)?);
+            let agent = self.inner.connect_when_listening(&self.inner.agent)?;
+            self.inner.run_agent(agent)
         })();
         if let Err(error) = started {
             _ = self.stop();
@@ -732,6 +801,21 @@ mod tests {
             .filter(|argument| argument.starts_with("scsi-cd"))
             .collect();
         assert_eq!(discs.len(), 3);
+        // The firmware boots the disc, which it wouldn't look at without a boot index, after
+        // the disk, and nothing else.
+        assert!(
+            arguments
+                .iter()
+                .any(|argument| argument.starts_with("nvme,") && argument.ends_with(",bootindex=0"))
+        );
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| argument.contains("bootindex="))
+                .count(),
+            2
+        );
+        assert!(discs.contains(&&"scsi-cd,bus=windows-drive.0,drive=windows,bootindex=1".to_string()));
         let joined = arguments.join(" ");
         for file in ["/isos/Win11.iso", "/cache/virtio-win.iso", "/m/seed.iso"] {
             assert!(joined.contains(file), "{file}");
