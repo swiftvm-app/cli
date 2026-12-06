@@ -124,11 +124,11 @@ impl Release {
     }
 }
 
-/// The language tag of `language`, unless Microsoft offers Windows in no such language. It is one
-/// of Microsoft's names for them, such as `French`, or a language tag, such as `fr` or `pt-BR`.
-pub(crate) fn language_tag(language: &str) -> Result<String> {
-    if let Some(tag) = wanted_language(language) {
-        return Ok(tag);
+/// Microsoft's name for `language`, unless it offers Windows in no such language. It is one of
+/// Microsoft's names for them, such as `French`, or a language tag, such as `fr` or `pt-BR`.
+pub(crate) fn language_name(language: &str) -> Result<&'static str> {
+    if let Some(name) = named_language(language) {
+        return Ok(name);
     }
     let mut names: Vec<&str> = LANGUAGES.iter().map(|(_, name)| *name).collect();
     names.sort_unstable();
@@ -142,20 +142,30 @@ pub(crate) fn language_tag(language: &str) -> Result<String> {
     ))
 }
 
-/// The language tags that `language` stands for, if Microsoft offers it.
-fn wanted_language(language: &str) -> Option<String> {
+/// Microsoft's name for `language`, given by that name or by a language tag, if it offers it.
+fn named_language(language: &str) -> Option<&'static str> {
     let language = language.trim();
-    if let Some((tag, _)) = LANGUAGES
+    if let Some((_, name)) = LANGUAGES
         .iter()
         .find(|(_, name)| name.eq_ignore_ascii_case(language))
     {
-        return Some((*tag).to_string());
+        return Some(name);
     }
     let tag = language.replace('_', "-");
+    let tag = plain_english(&tag);
     LANGUAGES
         .iter()
-        .any(|(prefix, _)| tag_is(&tag, prefix))
-        .then_some(tag)
+        .find(|(prefix, _)| tag_is(tag, prefix))
+        .map(|(_, name)| *name)
+}
+
+/// English without a country is the English of `English`, not of its wider world.
+fn plain_english(tag: &str) -> &str {
+    if tag.eq_ignore_ascii_case("en") {
+        "en-US"
+    } else {
+        tag
+    }
 }
 
 /// Whether the language tag `tag` is `prefix`, or a narrower one of it.
@@ -207,12 +217,7 @@ fn locale_tag(locale: &str) -> Option<String> {
 /// `available`, by its name for it, or English if none is.
 fn sku_language<'a>(preferred: &[String], available: &[&'a str]) -> Option<&'a str> {
     for tag in preferred {
-        // English without a country is the English of `English`, not of its wider world.
-        let tag = if tag.eq_ignore_ascii_case("en") {
-            "en-US"
-        } else {
-            tag
-        };
+        let tag = plain_english(tag);
         for (prefix, name) in LANGUAGES {
             if tag_is(tag, prefix)
                 && let Some(found) = available.iter().find(|available| *available == name)
@@ -231,10 +236,7 @@ fn sku_language<'a>(preferred: &[String], available: &[&'a str]) -> Option<&'a s
 /// Asks Microsoft for a link to Windows 11 for this computer's processor, in `language` if one
 /// was given, or else in the first of the user's languages that it has.
 pub(crate) fn latest(language: Option<&str>) -> Result<Release> {
-    let preferred = match language {
-        Some(language) => vec![language_tag(language)?],
-        None => preferred_languages(),
-    };
+    let asked = language.map(language_name).transpose()?;
     let client = Client::new();
     let page = client.text(PAGE.address, None)?;
     let edition = product_edition(&page).unwrap_or_else(|| PAGE.edition.to_string());
@@ -270,7 +272,16 @@ pub(crate) fn latest(language: Option<&str>) -> Result<Release> {
         .filter_map(|sku| Some((sku["Id"].as_str()?, sku["Language"].as_str()?)))
         .collect();
     let names: Vec<&str> = available.iter().map(|(_, name)| *name).collect();
-    let language = sku_language(&preferred, &names).ok_or_else(unexpected)?;
+    // A language asked for is that one or none, never another.
+    let language = match asked {
+        Some(asked) => names.iter().copied().find(|name| *name == asked).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Download,
+                format!("Microsoft doesn't offer Windows in {asked} today. {}", instead()),
+            )
+        })?,
+        None => sku_language(&preferred_languages(), &names).ok_or_else(unexpected)?,
+    };
     let (sku, _) = available
         .iter()
         .find(|(_, name)| *name == language)
@@ -595,17 +606,28 @@ mod tests {
 
     #[test]
     fn a_language_is_given_by_name_or_by_tag() {
-        assert_eq!(wanted_language("french").as_deref(), Some("fr"));
+        // Every name is itself, in any case.
+        for (_, name) in LANGUAGES {
+            assert_eq!(language_name(name).unwrap(), *name);
+            assert_eq!(language_name(&name.to_ascii_uppercase()).unwrap(), *name);
+        }
+        for (tag, name) in [
+            ("en", "English"),
+            ("en-US", "English"),
+            ("en-GB", "English (United Kingdom)"),
+            ("en-AU", "English (United Kingdom)"),
+            ("fr", "French"),
+            ("fr-CA", "French Canadian"),
+            ("pt_BR", "Brazilian Portuguese"),
+            ("de-AT", "German"),
+            ("zh-TW", "Chinese (Traditional)"),
+            ("sr-Latn-RS", "Serbian Latin"),
+        ] {
+            assert_eq!(language_name(tag).unwrap(), name, "{tag}");
+        }
+        assert!(language_name("e").is_err());
         assert_eq!(
-            wanted_language("Chinese (Traditional)").as_deref(),
-            Some("zh-Hant")
-        );
-        assert_eq!(wanted_language("pt_BR").as_deref(), Some("pt-BR"));
-        assert_eq!(wanted_language("de-AT").as_deref(), Some("de-AT"));
-        assert_eq!(language_tag("German").unwrap(), "de");
-        assert!(language_tag("e").is_err());
-        assert_eq!(
-            language_tag("Klingon").unwrap_err().code,
+            language_name("Klingon").unwrap_err().code,
             ErrorCode::InvalidArgument
         );
     }

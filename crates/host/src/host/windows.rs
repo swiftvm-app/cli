@@ -73,7 +73,7 @@ impl Host {
             }
             (None, language) => {
                 if let Some(language) = language {
-                    microsoft::language_tag(language)?;
+                    microsoft::language_name(language)?;
                 }
                 None
             }
