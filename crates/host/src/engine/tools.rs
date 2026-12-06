@@ -185,6 +185,21 @@ fn qemu_assets() -> [(String, &'static str); 3] {
     ]
 }
 
+/// The SHA-256 of each file of [`QEMU_RELEASE`], from its SHA256SUMS, kept here so that a file
+/// changed in the release, with its listed checksum, is still refused.
+fn qemu_sha256(asset: &str) -> Option<&'static str> {
+    Some(match asset {
+        "qemu-system-aarch64-macos.zst" => "c9c29c15a246b510b2f193a2ded6b055803e9aa57b70a944f6ef3082c891e7ec",
+        "qemu-system-aarch64-linux.zst" => "e5baa3cdaa9937ac5b840036bf1221dc7c678d46318ca8db7af6723477cae8dd",
+        "qemu-system-x86_64-linux.zst" => "764da90e15fb2a1ce5d927cf19cbce4b29611697f5aa317c1deab60a8ae6f28f",
+        "edk2-aarch64-code.fd.zst" => "093b6e33251b84e5c0247a7d88c2c623301c13146698a009e3c28beeeee7a513",
+        "edk2-arm-vars.fd.zst" => "aa66876fd0b54e1e1878dc48e0747babfb2959535d1d7d0625bb7d96b1cd7bdd",
+        "edk2-x86_64-code.fd.zst" => "f108878f3e8e44bd61bbc416cc6ef40d0a0ae4ad3a3d5452a5aa394b2704de04",
+        "edk2-i386-vars.fd.zst" => "8f60c443182e3f48cee340dbed255df57e277543a964eaa4b9adec1aeafbad18",
+        _ => return None,
+    })
+}
+
 /// The QEMU that the user chose with `<NAME>_QEMU`, whose firmware is next to it or where its
 /// installation keeps it, `../share/qemu`, as Homebrew's and a build's do.
 fn chosen_qemu() -> Result<Option<Qemu>> {
@@ -261,13 +276,14 @@ pub(crate) fn fetch_qemu(cache: &Path, progress: &mut dyn FnMut(u64, Option<u64>
     if let Some(found) = qemu_beside_program() {
         return Ok(found);
     }
-    let checksums = format!("{QEMU_RELEASE}/SHA256SUMS");
     for (asset, name) in qemu_assets() {
         let unpacked = cache.join(QEMU_FOLDER).join(name);
         if unpacked.is_file() {
             continue;
         }
         let url = format!("{QEMU_RELEASE}/{asset}");
+        let sha256 = qemu_sha256(&asset)
+            .ok_or_else(|| Error::new(ErrorCode::Io, format!("{asset} has no known checksum.")))?;
         let compressed = download::fetch_file(
             cache,
             &Wanted {
@@ -275,7 +291,7 @@ pub(crate) fn fetch_qemu(cache: &Path, progress: &mut dyn FnMut(u64, Option<u64>
                 folder: QEMU_FOLDER,
                 file_name: &asset,
                 algorithm: Algorithm::Sha256,
-                digest: Digest::Published(&checksums),
+                digest: Digest::Known(sha256),
             },
             progress,
         )?;
@@ -381,6 +397,15 @@ pub(crate) fn virtiofsd() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_file_of_qemu_has_a_known_checksum() {
+        for (asset, _) in qemu_assets() {
+            let sha256 = qemu_sha256(&asset).unwrap_or_else(|| panic!("{asset}"));
+            assert_eq!(sha256.len(), 64);
+            assert!(sha256.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+    }
 
     #[test]
     fn the_pinned_files_are_for_this_processor() {
