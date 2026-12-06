@@ -1,4 +1,4 @@
-//! What a Windows machine installs itself with: Microsoft's disc, which the user gives, the
+//! What a Windows machine installs itself with: Microsoft's disc, downloaded or given, the
 //! drivers of virtio-win and OpenSSH, which are downloaded, and a disc of this machine's own,
 //! `seed.iso`, whose `autounattend.xml` answers every question of Windows' setup.
 //!
@@ -111,6 +111,54 @@ pub(crate) fn computer_name(machine: &str) -> String {
     name.to_string()
 }
 
+/// The language Microsoft's disc at `path` sets Windows up in, such as `en-US`, which the answers
+/// to its setup must name: the one in the disc's label, `CCCOMA_A64FRE_FR-FR_DV9`, or US English
+/// when the label doesn't say.
+pub(crate) fn iso_language(path: &Path) -> Result<String> {
+    let mut descriptor = [0; 72];
+    let mut file = std::fs::File::open(path).at("open", path)?;
+    // The primary volume descriptor, the first, holds the label.
+    file.seek(SeekFrom::Start(16 * 2048)).at("read", path)?;
+    let read =
+        file.read_exact(&mut descriptor).is_ok() && descriptor[0] == 1 && &descriptor[1..6] == b"CD001";
+    let label = if read {
+        String::from_utf8_lossy(&descriptor[40..72]).into_owned()
+    } else {
+        String::new()
+    };
+    Ok(label_language(&label).unwrap_or_else(|| "en-US".to_string()))
+}
+
+/// The language tag in a disc's label, written as tags are: `SR-LATN-RS` is `sr-Latn-RS`. A
+/// language, then perhaps a script, then a region.
+fn label_language(label: &str) -> Option<String> {
+    let letters = |piece: &str, lengths: std::ops::RangeInclusive<usize>| {
+        lengths.contains(&piece.len()) && piece.bytes().all(|byte| byte.is_ascii_alphabetic())
+    };
+    let region = |piece: &str| {
+        letters(piece, 2..=2) || piece.len() == 3 && piece.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    label.trim().split('_').find_map(|part| {
+        let (language, script, place) = match part.split('-').collect::<Vec<_>>()[..] {
+            [language, place] => (language, None, place),
+            [language, script, place] if letters(script, 4..=4) => (language, Some(script), place),
+            _ => return None,
+        };
+        if !letters(language, 2..=3) || !region(place) {
+            return None;
+        }
+        let mut tag = language.to_ascii_lowercase();
+        if let Some(script) = script {
+            tag.push('-');
+            tag.push_str(&script[..1].to_ascii_uppercase());
+            tag.push_str(&script[1..].to_ascii_lowercase());
+        }
+        tag.push('-');
+        tag.push_str(&place.to_ascii_uppercase());
+        Some(tag)
+    })
+}
+
 /// The processor that Microsoft's disc at `path` is for, as this library calls them: `arm64` or
 /// `x86-64`. Found in the boot image that a UEFI computer starts the disc from. `None` when the
 /// disc has one that doesn't say.
@@ -193,19 +241,10 @@ pub(crate) fn check_iso(path: &Path) -> Result<()> {
             format!(
                 "{} is Windows for {arch} processors, and this computer's is {ARCH}. Microsoft offers Windows 11 for {ARCH} at {}.",
                 path.display(),
-                download_page()
+                crate::microsoft::download_page()
             ),
         )),
         _ => Ok(()),
-    }
-}
-
-/// Where Microsoft offers Windows 11 for this computer's processor.
-pub(crate) fn download_page() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "https://www.microsoft.com/software-download/windows11arm64"
-    } else {
-        "https://www.microsoft.com/software-download/windows11"
     }
 }
 
@@ -232,6 +271,8 @@ pub(crate) struct Seed<'a> {
     pub password: &'a str,
     /// The name of the image on Microsoft's disc to install.
     pub edition: &'a str,
+    /// The language that disc sets Windows up in, such as `en-US` ([`iso_language`]).
+    pub language: &'a str,
     pub agent: &'a [u8],
     pub openssh: &'a [u8],
 }
@@ -267,12 +308,16 @@ impl Seed<'_> {
             .map_or_else(String::new, |(_, key)| {
                 format!("<ProductKey><Key>{key}</Key><WillShowUI>Never</WillShowUI></ProductKey>")
             });
+        // Setup stops to ask unless these name a language that the disc has.
+        let language = xml(self.language);
+        let locales = format!(
+            "<InputLocale>{language}</InputLocale><SystemLocale>{language}</SystemLocale>\
+             <UILanguage>{language}</UILanguage><UserLocale>{language}</UserLocale>"
+        );
         let windows_pe = [
             component(
                 "Microsoft-Windows-International-Core-WinPE",
-                "<SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>\
-                 <InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale>\
-                 <UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>",
+                &format!("<SetupUILanguage><UILanguage>{language}</UILanguage></SetupUILanguage>{locales}"),
             ),
             component(
                 "Microsoft-Windows-Setup",
@@ -319,11 +364,7 @@ impl Seed<'_> {
         ]
         .join("\n");
         let oobe = [
-            component(
-                "Microsoft-Windows-International-Core",
-                "<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale>\
-                 <UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>",
-            ),
+            component("Microsoft-Windows-International-Core", &locales),
             component(
                 "Microsoft-Windows-Shell-Setup",
                 &format!(
@@ -396,10 +437,15 @@ mod tests {
             user: "dev",
             password: "p<&>\"'",
             edition: DEFAULT_EDITION,
+            language: "fr-FR",
             agent: b"agent",
             openssh: b"msi",
         };
         let answers = seed.autounattend();
+        // In the language of the disc, everywhere, and nowhere in another.
+        assert_eq!(answers.matches("<UILanguage>fr-FR</UILanguage>").count(), 3);
+        assert_eq!(answers.matches("<UserLocale>fr-FR</UserLocale>").count(), 2);
+        assert!(!answers.contains("en-US"));
         assert!(answers.contains("<Value>p&lt;&amp;&gt;&quot;&apos;</Value>"));
         assert!(answers.contains("<Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key>"));
         assert!(answers.contains("BypassTPMCheck"));
@@ -477,6 +523,51 @@ mod tests {
         std::fs::write(&not_bootable, vec![0; 2048 * 20]).unwrap();
         assert!(iso_architecture(&not_bootable).is_err());
         for path in [arm, x86, neither, not_bootable] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_language_of_a_disc_is_in_its_label() {
+        assert_eq!(
+            label_language("CCCOMA_A64FRE_EN-US_DV9").as_deref(),
+            Some("en-US")
+        );
+        assert_eq!(
+            label_language("CCCOMA_X64FRE_FR-FR_DV9      ").as_deref(),
+            Some("fr-FR")
+        );
+        assert_eq!(
+            label_language("CCCOMA_X64FRE_ZH-CN_DV9").as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(
+            label_language("CCCOMA_A64FRE_SR-LATN-RS_DV9").as_deref(),
+            Some("sr-Latn-RS")
+        );
+        assert_eq!(
+            label_language("CCCOMA_X64FRE_ES-MX_DV9").as_deref(),
+            Some("es-MX")
+        );
+        assert_eq!(label_language("WIN11"), None);
+        assert_eq!(label_language("MY-DISC-2024"), None);
+        assert_eq!(label_language("ES-419_X").as_deref(), Some("es-419"));
+        assert_eq!(label_language("X64-FRE"), None);
+        assert_eq!(label_language(""), None);
+
+        // Read from the primary volume descriptor, and US English without one.
+        // Loaders of lengths of their own: each length is a file of its own.
+        let labelled = disc(b"a labelled disc");
+        let mut bytes = std::fs::read(&labelled).unwrap();
+        let descriptor = &mut bytes[16 * 2048..17 * 2048];
+        descriptor[0] = 1;
+        descriptor[1..6].copy_from_slice(b"CD001");
+        descriptor[40..72].copy_from_slice(b"CCCOMA_A64FRE_DE-DE_DV9         ");
+        std::fs::write(&labelled, bytes).unwrap();
+        assert_eq!(iso_language(&labelled).unwrap(), "de-DE");
+        let unlabelled = disc(b"an unlabelled disc");
+        assert_eq!(iso_language(&unlabelled).unwrap(), "en-US");
+        for path in [labelled, unlabelled] {
             std::fs::remove_file(path).unwrap();
         }
     }

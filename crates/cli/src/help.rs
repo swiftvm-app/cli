@@ -265,7 +265,11 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "--iso <file>",
-                "Install Windows from Microsoft's Windows 11 ISO for this computer's processor. Required for create windows.",
+                "Install Windows from this Windows 11 ISO, for this computer's processor, rather than download it from Microsoft.",
+            ),
+            (
+                "--language <name>",
+                "The language of the Windows downloaded from Microsoft, by name or tag: French, fr, pt-BR. Defaults to the first of your languages that Microsoft offers, or English.",
             ),
             (
                 "--edition <name>",
@@ -554,7 +558,7 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
             sections.push(section(
                 ui,
                 "Windows",
-                invocation(ui, "create", "windows --iso Win11.iso --name win"),
+                invocation(ui, "create", "windows --name win --language French"),
             ));
         }
         "start" | "stop" => sections.push(restart_example(ui)),

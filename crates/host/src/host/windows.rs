@@ -1,16 +1,26 @@
-//! Creation of a Windows machine from Microsoft's disc. The machine installs Windows on its
-//! first start, unattended ([`crate::windows`]).
+//! Creation of a Windows machine from Microsoft's disc, which is downloaded from Microsoft unless
+//! the user gives one. The machine installs Windows on its first start, unattended
+//! ([`crate::windows`]).
 
 use super::{CreateOptions, DEFAULT_CPUS, DISK_FILE, GuestOs, Host, Machine, Progress, mac_address};
 use crate::store::{Config, DiskConfig, DiskFormat, Install, WINDOWS_CONFIG_VERSION};
 use crate::{
-    Context, Error, ErrorCode, NAME, Result, download, engine, images, now, random_hex, seed, windows,
+    Context, Error, ErrorCode, NAME, Result, download, engine, images, microsoft, now, random_hex, seed,
+    windows,
 };
 
 const DEFAULT_WINDOWS_MEMORY: u64 = 8 << 30;
 const SMALLEST_WINDOWS_MEMORY: u64 = 2 << 30;
 const DEFAULT_WINDOWS_DISK: u64 = 64 << 30;
 const SMALLEST_WINDOWS_DISK: u64 = 32 << 30;
+
+/// Where Windows is installed from.
+enum Disc {
+    /// The user's file.
+    Given(std::path::PathBuf),
+    /// Microsoft's download, which goes in the cache.
+    Microsoft(microsoft::Release),
+}
 
 pub(super) fn no_saved_images() -> Error {
     Error::new(
@@ -46,17 +56,28 @@ impl Host {
             ));
         }
         let shares = super::create_shares(&options)?;
-        let Some(iso) = &options.iso else {
-            return Err(invalid(format!(
-                "Windows installs from Microsoft's disc: create windows --iso <file>. Download Windows 11 at {}.",
-                windows::download_page()
-            )));
+        // Microsoft's disc: the one given, or Microsoft's own download in the language asked for.
+        let given = match (&options.iso, &options.language) {
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "--language picks the Windows that is downloaded, and doesn't apply with --iso.".into(),
+                ));
+            }
+            (Some(iso), None) => {
+                let iso = iso.canonicalize().at("open", iso)?;
+                if !iso.is_file() {
+                    return Err(invalid(format!("{} isn't a file.", iso.display())));
+                }
+                windows::check_iso(&iso)?;
+                Some(iso)
+            }
+            (None, language) => {
+                if let Some(language) = language {
+                    microsoft::language_tag(language)?;
+                }
+                None
+            }
         };
-        let iso = iso.canonicalize().at("open", iso)?;
-        if !iso.is_file() {
-            return Err(invalid(format!("{} isn't a file.", iso.display())));
-        }
-        windows::check_iso(&iso)?;
 
         let user = match &options.user {
             Some(user) => user.clone(),
@@ -99,6 +120,11 @@ impl Host {
             return Err(invalid("Windows needs a disk of at least 32 GiB.".into()));
         }
 
+        // Asked first: Microsoft is the likeliest to refuse, and answers at once.
+        let disc = match given {
+            Some(iso) => Disc::Given(iso),
+            None => Disc::Microsoft(microsoft::latest(options.language.as_deref())?),
+        };
         engine::prepare(GuestOs::Windows, &self.cache, &mut |received, total| {
             progress(Progress::DownloadingEngine { received, total })
         })?;
@@ -106,6 +132,15 @@ impl Host {
         let drivers = download::fetch_file(&self.cache, &windows::DRIVERS, &mut downloading)?;
         let openssh = download::fetch_file(&self.cache, &windows::OPENSSH, &mut downloading)?;
         let openssh = std::fs::read(&openssh).at("read", &openssh)?;
+        let iso = match disc {
+            Disc::Given(iso) => iso,
+            Disc::Microsoft(release) => {
+                let iso = download::fetch_file(&self.cache, &release.wanted(), &mut downloading)?;
+                windows::check_iso(&iso)?;
+                iso
+            }
+        };
+        let language = windows::iso_language(&iso)?;
 
         let mut staged = self.store.stage()?;
         // Empty: Windows' setup partitions it.
@@ -144,6 +179,7 @@ impl Host {
                     user: &config.user,
                     password: &password,
                     edition: &edition,
+                    language: &language,
                     agent: crate::WINDOWS_AGENT,
                     openssh: &openssh,
                 }

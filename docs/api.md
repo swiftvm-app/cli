@@ -54,7 +54,7 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 
 | `progress` | Fields | Step |
 |---|---|---|
-| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading. `create windows` reports the virtio-win drivers and then OpenSSH, the first time, each counting from 0 |
+| `downloading` | `received`, `total` (bytes; `total` may be `null`) | The image is downloading. `create windows` reports the virtio-win drivers, OpenSSH and then Windows, the first time, each counting from 0 |
 | `downloading-engine` | `received`, `total` | The engine and its firmware, the first time: cloud-hypervisor on Linux, and QEMU for Windows guests on either system |
 | `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
@@ -159,7 +159,7 @@ What the agent in a running guest reports:
 | `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
-| `create windows --iso <file> [--edition <name>]` | `{"machine": Machine}`. Reports progress while QEMU, the virtio-win drivers and OpenSSH download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
+| `create windows [--iso <file> \| --language <name>] [--edition <name>]` | `{"machine": Machine}`. Without `--iso`, downloads Windows 11 from Microsoft, in `--language` (Microsoft's name for it, such as `French`, or a language tag, such as `fr`), or else in the first of the user's languages that Microsoft offers, or English. A refusal from Microsoft, or a page without a checksum for that language, is `download`; the message names `--iso`. Reports progress while QEMU, the virtio-win drivers, OpenSSH and Windows download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
 | `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
 | `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |

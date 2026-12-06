@@ -81,12 +81,18 @@ When copying an older saved Mac that lacks hardware requirements, pass its origi
 
 ## Run a Windows guest
 
-On an Apple silicon Mac or on Linux with KVM, install Windows 11 from Microsoft's ISO for your processor: [Arm64](https://www.microsoft.com/software-download/windows11arm64) on a Mac, x64 on most Linux computers.
+On an Apple silicon Mac or on Linux with KVM, `svm` downloads Windows 11 from Microsoft for your processor and installs it:
 
 ```sh
-svm create windows --iso ~/Downloads/Win11_24H2_English_Arm64.iso --name win
+svm create windows --name win
 svm start win
 svm wait win
+```
+
+The download is in the first of your languages that Microsoft offers Windows in, or English; `--language` picks another, by name or tag, such as `French` or `pt-BR`. Setup runs in the language of the disc, downloaded or given, which `svm` reads from its label. It is about 8.5 GB, checked against the checksum on Microsoft's download page, and kept in the cache, where later machines reuse it while Microsoft offers the same build. Nothing deletes it: remove old ones from `~/Library/Caches/svm/windows` (`~/.cache/svm/windows` on Linux) once no machine is still installing from them. `create windows` asks Microsoft each time, and Microsoft sometimes refuses, often over a VPN or after many requests: then download the ISO yourself, [Arm64](https://www.microsoft.com/software-download/windows11arm64) on a Mac or [x64](https://www.microsoft.com/software-download/windows11) on most Linux computers, and give it with `--iso`:
+
+```sh
+svm create windows --iso ~/Downloads/Win11_25H2_English_Arm64.iso --name win
 ```
 
 The first start installs Windows unattended, which takes 10 to 30 minutes. `wait` returns once the guest agent answers. Windows machines run on QEMU, which `svm` downloads once, the first time it needs it: a build of its own, published with its releases, under 10 MB. `SVM_QEMU` names another `qemu-system-*` program, with its EDK2 firmware next to it or in `../share/qemu`.

@@ -19,6 +19,7 @@ mod layers;
 mod lock;
 mod mac_storage;
 mod mac_tools;
+mod microsoft;
 mod paths;
 mod png;
 pub mod process;
