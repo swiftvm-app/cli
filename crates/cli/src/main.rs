@@ -365,7 +365,7 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 words,
                 &[
                     "name", "cpus", "memory", "disk", "user", "password", "script", "share", "ipsw", "iso",
-                    "edition",
+                    "edition", "language",
                 ],
                 &["nested"],
             )?;
@@ -373,6 +373,7 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 ipsw: arguments.value("ipsw").map(Into::into),
                 iso: arguments.value("iso").map(Into::into),
                 edition: arguments.value("edition"),
+                language: arguments.value("language"),
                 image: arguments.subject("image")?.to_string(),
                 name: arguments.value("name"),
                 cpus: arguments.number("cpus")?,

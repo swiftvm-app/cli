@@ -85,11 +85,13 @@ pub(crate) fn cached_file(cache: &Path, wanted: &Wanted) -> Option<PathBuf> {
     let file = place(cache, wanted);
     let checked: Checked = serde_json::from_slice(&std::fs::read(beside(&file, ".json")).ok()?).ok()?;
     let size = std::fs::metadata(&file).ok()?.len();
-    let digest_matches = match wanted.digest {
+    // A file whose checksum is known is that file wherever it came from, as Microsoft's discs are,
+    // whose links change every day.
+    let same = match wanted.digest {
         Digest::Known(digest) => checked.digest == digest,
-        Digest::Published(_) => true,
+        Digest::Published(_) => checked.url == wanted.url,
     };
-    (checked.url == wanted.url && checked.size == size && digest_matches).then_some(file)
+    (same && checked.size == size).then_some(file)
 }
 
 /// The checksum that the checked image at `file` in the cache was found to have.
@@ -215,7 +217,7 @@ pub(crate) fn has_ipsw(cache: &Path) -> bool {
     })
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls_graviola::default_provider()))
         .build();

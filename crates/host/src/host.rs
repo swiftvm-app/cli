@@ -62,8 +62,13 @@ pub struct CreateOptions {
     pub image: String,
     /// An Apple restore image for a fresh macOS installation.
     pub ipsw: Option<PathBuf>,
-    /// Microsoft's disc of Windows, which a Windows machine installs itself from.
+    /// Microsoft's disc of Windows, which a Windows machine installs itself from. Without one,
+    /// Windows 11 is downloaded from Microsoft.
     pub iso: Option<PathBuf>,
+    /// The language of the Windows that is downloaded: Microsoft's name for it, such as `French`,
+    /// or a language tag, such as `fr`. Without one, the first of the user's languages that
+    /// Microsoft offers, or English.
+    pub language: Option<String>,
     /// The edition of Windows on that disc to install, as the disc names it: `Windows 11 Pro`.
     pub edition: Option<String>,
     pub name: Option<String>,
@@ -468,7 +473,7 @@ impl Host {
         if engine::windows_supported() && matches!(saved::find(&self.store, "windows"), Ok(None)) {
             found.push(ImageSummary {
                 id: "windows".into(),
-                name: "Windows 11, from Microsoft's ISO".into(),
+                name: "Windows 11, from Microsoft".into(),
                 os: GuestOs::Windows,
                 kind: ImageKind::Catalog,
                 cached: false,
@@ -564,10 +569,10 @@ impl Host {
             Source::Saved(saved) if saved.os == GuestOs::Windows => {
                 return Err(windows::no_saved_images());
             }
-            _ if options.iso.is_some() || options.edition.is_some() => {
+            _ if options.iso.is_some() || options.edition.is_some() || options.language.is_some() => {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
-                    "--iso and --edition apply only to create windows.",
+                    "--iso, --edition and --language apply only to create windows.",
                 ));
             }
             Source::Macos => return self.create_mac(options, None, progress),

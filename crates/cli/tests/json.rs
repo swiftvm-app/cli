@@ -296,6 +296,12 @@ fn windows_options_are_routed_and_checked_before_any_download() {
     );
     assert_eq!(failed.status.code(), Some(2));
     assert_eq!(result["error"]["code"], "invalid-argument");
+    let (failed, result) = run(
+        "linux-language",
+        &["create", "debian-13", "--language", "French", "--json"],
+    );
+    assert_eq!(failed.status.code(), Some(2));
+    assert_eq!(result["error"]["code"], "invalid-argument");
 
     let store = folder("windows-checks");
     let (_, images) = run("windows-images", &["images", "--json"]);
@@ -314,7 +320,11 @@ fn windows_options_are_routed_and_checked_before_any_download() {
     } else {
         "unsupported"
     };
-    assert_eq!(code(&["create", "windows", "--json"]), expected);
+    // Checked before Microsoft is asked for Windows.
+    assert_eq!(
+        code(&["create", "windows", "--language", "Klingon", "--json"]),
+        expected
+    );
     // Not a disc that a computer starts from.
     let iso = store.join("blank.iso");
     std::fs::write(&iso, vec![0; 64 * 1024]).unwrap();
@@ -322,6 +332,21 @@ fn windows_options_are_routed_and_checked_before_any_download() {
     assert_eq!(code(&["create", "windows", "--iso", iso, "--json"]), expected);
     assert_eq!(
         code(&["create", "windows", "--iso", iso, "--script", "docker", "--json"]),
+        expected
+    );
+    // Refused before the disc is looked at: without --language, a missing one is `io`.
+    let missing = store.join("missing.iso");
+    let missing = missing.to_str().unwrap();
+    assert_eq!(
+        code(&[
+            "create",
+            "windows",
+            "--iso",
+            missing,
+            "--language",
+            "French",
+            "--json"
+        ]),
         expected
     );
     // Nothing was made, and nothing was downloaded.
