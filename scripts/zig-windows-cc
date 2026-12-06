@@ -4,13 +4,15 @@
 # targets ask for the older msvcrt and for options that zig doesn't take, which are left out.
 # So are -Bstatic and -Bdynamic: with -Bdynamic zig looks for a DLL, and the import libraries
 # of windows-sys are libraries of the static kind (lib*.a). Newer Rust asks for synchronization,
-# the import library of WaitOnAddress, which zig's MinGW has under its API set's name.
+# the import library of WaitOnAddress, which zig's MinGW has under its API set's name, and asks
+# for libunwind with --unwindlib, which zig doesn't take, rather than with -lunwind, which it does.
 set -eu
 [ -n "${ZIG_TARGET:-}" ] || { echo "zig-windows-cc: set ZIG_TARGET, such as aarch64-windows-gnu" >&2; exit 1; }
 for argument in "$@"; do
     case $argument in
         --target=* | -lmsvcrt | -nolibc | --unwindlib=none | -Wl,-O1 | -Wl,-Bstatic | -Wl,-Bdynamic) ;;
         -lsynchronization) set -- "$@" -lapi-ms-win-core-synch-l1-2-0 ;;
+        --unwindlib=libunwind) set -- "$@" -lunwind ;;
         *) set -- "$@" "$argument" ;;
     esac
     shift
