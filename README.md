@@ -75,7 +75,7 @@ svm ssh dev-mac
 svm stop dev-mac
 ```
 
-Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Image archive transfer and VNC desktop commands currently support Linux guests.
+Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Programs run from a read-only share if they are signed, as on any Apple silicon Mac, and if the file has no `com.apple.quarantine` attribute: Gatekeeper kills a quarantined one, and nothing in the guest can lift that. Run `xattr -dr com.apple.quarantine <folder>` on this computer. macOS allows two virtual machines at once: a third `start` fails with the error code `limit`. Image archive transfer and VNC desktop commands currently support Linux guests.
 
 When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
 

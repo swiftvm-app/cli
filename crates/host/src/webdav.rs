@@ -277,13 +277,13 @@ impl Inner {
             "MOVE" => self.transfer(request, true),
             "COPY" => self.transfer(request, false),
             // Windows sets a file's times and attributes so, and takes no for an error.
-            "PROPPATCH" => self.refuse_in_read_only(request).and_then(|()| Ok(Response::xml(
+            "PROPPATCH" => self.refuse_in_read_only(request).map(|()| Response::xml(
                 207,
                 format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{}</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>",
                     xml(&self.href(&request.path, false))
                 ),
-            ))),
+            )),
             // Windows locks a file before it writes it, but nothing else here writes the folders:
             // every lock is granted, and holds nothing. Not in a folder that nothing writes.
             "LOCK" => {
