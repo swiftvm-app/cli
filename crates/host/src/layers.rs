@@ -29,7 +29,11 @@ use crate::{Context, Error, ErrorCode, Result, download, import};
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// A chain longer than this is taken to be damaged.
-const DEEPEST: usize = 64;
+pub(crate) const DEEPEST: usize = 64;
+
+/// The most layers that an image may stand on, its own included. Machines made from it need two
+/// more: their own, and room for a snapshot.
+pub(crate) const MOST_IN_AN_IMAGE: usize = DEEPEST - 2;
 
 /// Which layer an image became.
 #[derive(Serialize, Deserialize)]
@@ -422,6 +426,42 @@ fn closure(store: &Store, roots: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
     seen
 }
 
+/// Whether the sealed layer `top` is built on the sealed layer `hash`, directly or not.
+pub(crate) fn stands_on(store: &Store, top: &[u8; 32], hash: &[u8; 32]) -> bool {
+    let mut next = Header::read(&path(store, top))
+        .ok()
+        .and_then(|header| header.parent);
+    for _ in 0..=DEEPEST {
+        let Some(parent) = next else {
+            return false;
+        };
+        if parent == *hash {
+            return true;
+        }
+        next = Header::read(&path(store, &parent))
+            .ok()
+            .and_then(|header| header.parent);
+    }
+    false
+}
+
+/// The catalog image that the layer `hash` is, if it is one.
+pub(crate) fn catalog_image(store: &Store, hash: &[u8; 32]) -> Option<String> {
+    let notes = directory(store).join("images");
+    for entry in std::fs::read_dir(notes).into_iter().flatten().flatten() {
+        if let Ok(text) = std::fs::read(entry.path())
+            && let Ok(made) = serde_json::from_slice::<Made>(&text)
+            && from_hex(&made.layer) == Some(*hash)
+        {
+            return crate::images::catalog()
+                .into_iter()
+                .find(|image| image.url == made.url)
+                .map(|image| image.id);
+        }
+    }
+    None
+}
+
 /// The machines whose disk or snapshots are built on the sealed layer `hash`. One that is being
 /// created is called so.
 pub(crate) fn dependents(store: &Store, hash: &[u8; 32]) -> Vec<String> {
@@ -541,6 +581,7 @@ mod tests {
             url: "https://example.invalid/image.raw".into(),
             checksums: String::new(),
             algorithm: Algorithm::Sha256,
+            disk: 0,
         };
 
         let hash = base(&store, &image, &file, &mut |_| {}).unwrap();

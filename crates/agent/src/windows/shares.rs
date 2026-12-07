@@ -27,7 +27,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Where what the host asked for last is kept: by this program, in Program Files, which only
 /// administrators and SYSTEM may change. What is kept there SYSTEM maps as Windows starts.
-fn saved() -> Option<PathBuf> {
+pub fn saved() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("shares.json"))
 }
 

@@ -230,6 +230,22 @@ pub(super) fn save_image(store: &Store, directory: &Path, image: &SavedImage) ->
     })
 }
 
+/// Writes the manifest of the image `image` again, whole or not at all. Called with the store's
+/// lock held.
+pub(super) fn write_manifest(store: &Store, image: &SavedImage) -> Result<()> {
+    let path = image_dir(store, &image.name).join(MANIFEST);
+    let partial = path.with_extension("json.new");
+    fs::write(
+        &partial,
+        serde_json::to_vec_pretty(image).expect("an image is plain data"),
+    )
+    .at("write", &partial)?;
+    fs::File::open(&partial)
+        .and_then(|file| file.sync_all())
+        .at("write", &partial)?;
+    fs::rename(&partial, &path).at("write", &path)
+}
+
 /// Copies the boot files into a staged machine. Only the model and boot state belong to the
 /// image. Each new machine gets its own identifier.
 pub(crate) fn create_from_image(
@@ -337,6 +353,7 @@ mod tests {
             user: "example".into(),
             disk_size: 3,
             from: "macos".into(),
+            base: None,
             scripts: Vec::new(),
             key: None,
             created: 0,

@@ -72,7 +72,7 @@ fn help_works_at_each_command_depth_and_respects_guest_arguments() {
     for (topic, expected) in [
         (vec!["create"], "--script <script>"),
         (vec!["image"], "Actions"),
-        (vec!["image", "save"], "--delete"),
+        (vec!["image", "save"], "--on-top"),
         (vec!["disk", "check"], ".layer"),
         (vec!["mcp"], "claude mcp add"),
     ] {

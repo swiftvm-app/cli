@@ -227,16 +227,20 @@ fn actions(command: &str) -> &'static [Entry] {
         "image" => &[
             (
                 "save",
-                "<machine> <name> [--delete]",
-                "Save a machine as an image. New Linux machines receive a fresh hostname, machine ID and SSH keys. A new Mac receives a fresh machine identifier. A running source machine shuts down and restarts unless deleted.",
+                "<machine> <name> [options]",
+                "Save a machine as an image. New Linux machines receive a fresh hostname, machine ID and SSH keys. A new Mac receives a fresh machine identifier. A new Windows machine receives a computer name and machine GUID of its own. A running source machine shuts down and restarts unless deleted.",
             ),
             (
                 "delete",
                 "<image>",
-                "Delete a saved image once no machines use it. Also available as image rm.",
+                "Delete a saved image once no machines or images built on it remain. Also available as image rm.",
             ),
             ("rename", "<image> <name>", "Give a saved image a new name."),
-            ("export", "<image> <file>", "Write a saved image to one file."),
+            (
+                "export",
+                "<image> <file>",
+                "Write a saved image to one file. An image saved with --on-top is written whole.",
+            ),
             ("import", "<file> [options]", "Import an exported image."),
         ],
         "disk" => &[
@@ -295,7 +299,7 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "--script <script>",
-                "Run a built-in script or a script file during first boot. Repeat to run several in order.",
+                "Run a built-in script or a script file during first boot. Repeat to run several in order. Linux guests only: other guests fail with unsupported.",
             ),
             (
                 "--share <folder>",
@@ -303,10 +307,13 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
             (
                 "--nested",
-                "Enable nested virtualization on Macs with M3 or later and macOS 15 or later.",
+                "Enable nested virtualization on a Linux guest on Macs with M3 or later and macOS 15 or later. Fails with unsupported for other guests and computers.",
             ),
         ],
-        "start" => &[("--gui", "Open the native display of a macOS guest on this Mac.")],
+        "start" => &[(
+            "--gui",
+            "Open the native display of a macOS guest on this Mac. A Mac runs two virtual Macs at most: a third fails with limit, to try again once one has stopped.",
+        )],
         "stop" => &[
             (
                 "--timeout <seconds>",
@@ -345,7 +352,13 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "cp" => &[("--user <name>", "Guest account to use for the copy.")],
-        "image save" => &[("--delete", "Delete the source machine after saving the image.")],
+        "image save" => &[
+            ("--delete", "Delete the source machine after saving the image."),
+            (
+                "--on-top",
+                "Save only what the machine wrote since it was made, on the image it was made from. Takes time and room for that alone. The image can't be deleted while this one exists, and stands on 16 images and 62 layers at most.",
+            ),
+        ],
         "image import" => &[("--name <name>", "Override the name stored in the exported image.")],
         "click" => &[
             ("--right", "Use the right mouse button."),

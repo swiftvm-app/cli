@@ -34,13 +34,14 @@ svm <command> [arguments] --json
 | `download` | An image or the engine couldn't be downloaded |
 | `checksum` | A download isn't what its publisher says it should be |
 | `image` | An image is damaged, or in a format that isn't read |
-| `unsupported` | This computer or this build can't do it |
+| `unsupported` | This computer, this build or this guest can't do it: `--nested` and `--script` for a Mac or a Windows guest, `--nested` on a computer that can't nest, an unattended Mac setup (`--password`) on a host older than macOS 27 |
 | `engine` | The virtualization engine refused or failed |
 | `protocol` | The other side of a connection said something that wasn't understood |
 | `io` | A file or a socket failed |
 | `guest` | The guest's agent doesn't answer, or nothing in the guest listens on the port |
 | `timed-out` | It took longer than it was given |
-| `in-use` | An image that machines are built on |
+| `in-use` | An image that machines or other images are built on |
+| `limit` | A limit of this computer that frees up when something stops. A third Mac `start`ed while two run: try again once one has stopped. Exit status 1 |
 
 Treat a code you don't know as a failure. Newer versions may add codes.
 
@@ -58,7 +59,7 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 | `downloading-engine` | `received`, `total` | The engine and its firmware, the first time: cloud-hypervisor on Linux, and QEMU for Windows guests on either system |
 | `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
-| `compressing` | `fraction` | A machine's disk is being compressed into an image |
+| `compressing` | `fraction` | A machine's disk is being compressed into an image. Not for `image save --on-top`, which compresses nothing |
 | `importing` | `fraction` | An exported image is being read |
 
 `wait` writes a line whenever the guest's state changes:
@@ -134,6 +135,34 @@ Windows sees changes made on this computer when it next looks, which may take a 
 | `kind` | `catalog`, `saved` (made with `image save`) or `automatic` (made by the first machine with setup scripts) |
 | `cached` | It is on this computer. For the `macos` catalog entry, the cache contains an Apple restore image. Creation checks Apple for the current compatible build |
 | `size`, `user`, `created` | Optional. Only for images made from machines |
+| `base` | Optional. The image that this one was saved on top of with `image save --on-top`: its layers are this image's, so that one can't be deleted while this one exists. Left out for an image that stands alone |
+| `min_cpus`, `min_memory`, `min_disk` | Optional. The least that a machine of the image has: processors, memory in bytes, and disk size in bytes. `create` fails with `invalid-argument` for less, naming what is needed. One that isn't known yet is left out: all of them for `macos` until a restore image is in the cache, and `min_disk`. For a catalog Linux image that hasn't been downloaded, `min_disk` is its disk's size when this build was made, which the download may change |
+
+An image that was saved from a machine needs a disk as large as the machine's, and the memory and processors of its system: a Linux image 1 processor and 256 MiB, a Windows image 1 processor and 2 GiB, a Mac image what Apple's restore image said. A Windows 11 image from Microsoft needs a disk of 32 GiB.
+
+#### Images on top of others
+
+`image save <machine> <name>` writes the machine's whole disk into one new compressed layer. Its time and its room are those of the disk, and it shares nothing with the image that the machine was made from. `image save <machine> <name> --on-top` saves only what the machine wrote since it was made. The image's layer is the machine's own layer, sealed as `snapshot` seals it, on the layers that the machine was built on, which are the image that it was made from and whatever snapshots lie between. Nothing is compressed again or copied, so the time and the `size` of the image are those of what the machine wrote, not of its disk. The machine goes on with a new layer on top.
+
+- An image that others are built on can't be deleted: `in-use`, naming the images, and the machines too. So can't an image whose layers machines or images stand on. The source machine of an image saved on top stands on it until it is deleted, so `image save --delete` is how to replace an image by one on top of it.
+- `rename` has the images that are built on one name it as their `base`.
+- `image export` writes an image on top of others whole, as one layer, which takes as long as `image save` without `--on-top` and as much room as the disk holds. `image import` makes an image of its own, with no `base`.
+- On a Mac there are no layers: an image is a copy of the disk made by APFS cloning, which also shares what the machine hasn't changed and takes room for what it writes. `--on-top` records `base` and holds the image to the same rule for deleting. A store on another file system copies the whole disk.
+- Snapshots between an image and the machine that was saved on top of it are in the new image's layers.
+
+How deep: at most 16 images can be saved on top of each other, and an image stands on 62 layers at most, itself and the layers under it, whichever comes first. A machine made from it has a layer of its own, and a snapshot of its own, which is the 64 that a disk takes. `image save --on-top` beyond either fails with `invalid-argument`, saying to save without `--on-top`, which makes an image of its own. A snapshot that would pass 63 layers fails the same way.
+
+What reading through layers costs: nothing is read or searched below the layer that holds a cluster, beyond a lookup in the map of each layer in between. Every layer's map is read into memory when the disk is opened, 12 bytes for each 64 KiB of the disk: 12 MiB a layer for a disk of 64 GiB. Measured on this computer (Apple silicon, 64 GiB disk, 1 GiB of data in the lowest layer, a few clusters in each layer above it, read from the top, from the page cache; `cargo test --release -p disk --test depth -- --ignored`):
+
+| Layers | Open | Memory | Sequential 1 MiB reads | Random 4 KiB reads |
+|---|---|---|---|---|
+| 1 | 1 ms | | 8135 MiB/s | 137167 a second (536 MiB/s) |
+| 8 | 4 ms | | 8207 MiB/s | 131289 a second (513 MiB/s) |
+| 16 | 7 ms | | 8247 MiB/s | 130255 a second (509 MiB/s) |
+| 32 | 14 ms | | 7757 MiB/s | 118965 a second (465 MiB/s) |
+| 63 | 52 ms | 372 MiB | 6295 MiB/s | 92838 a second (363 MiB/s) |
+
+So a disk of 16 layers reads as fast as one of 1, within the noise, and one of 63 at 70 to 75 per cent. A guest's own disk is slower than any of these, and what a read costs there is that of the clusters it wasn't in the page cache for.
 
 ### Snapshot
 

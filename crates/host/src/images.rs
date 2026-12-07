@@ -31,6 +31,9 @@ pub struct Image {
     /// A listing of checksums by its publisher, in which the image's file is looked up.
     pub checksums: String,
     pub algorithm: Algorithm,
+    /// The size of the disk it holds when this was written, in bytes: what it is known to
+    /// need before it has been downloaded, which is when its file says.
+    pub disk: u64,
 }
 
 impl Image {
@@ -57,6 +60,7 @@ struct File {
     url: String,
     checksums: String,
     algorithm: Algorithm,
+    disk: u64,
 }
 
 /// The images that this computer can run, in the catalog's order.
@@ -74,6 +78,7 @@ pub(crate) fn catalog() -> Vec<Image> {
                 url: file.url,
                 checksums: file.checksums,
                 algorithm: file.algorithm,
+                disk: file.disk,
             })
         })
         .collect()

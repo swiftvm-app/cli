@@ -39,6 +39,11 @@ mod windows;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "windows/shares.rs"]
 mod shares;
+// Built for its tests elsewhere too: what it decides is plain data.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "windows/identity.rs"]
+mod instance;
 
 use std::io::{BufWriter, Write};
 #[cfg(unix)]

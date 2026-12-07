@@ -48,6 +48,10 @@ pub(crate) struct SavedImage {
     pub disk_size: u64,
     /// The image of the catalog that it goes back to.
     pub from: String,
+    /// The image that it was saved on top of, whose layers it is built on. Left out for one that
+    /// stands alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// The setup scripts that an automatic image ran, by their names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<String>,
@@ -204,27 +208,127 @@ pub(crate) fn write(store: &Store, image: &SavedImage) -> Result<()> {
     layers::sync_folder(&folder)
 }
 
-/// Removes the image's note. Called with the store's lock held.
+/// Where a Windows image keeps the firmware's variables that its machines start with: the boot
+/// entry of the installed Windows is in them.
+pub(crate) fn variables(store: &Store, name: &str) -> PathBuf {
+    directory(store).join(format!("{name}.{VARIABLES}"))
+}
+
+/// The name of a machine's firmware variables, in its folder.
+pub(crate) const VARIABLES: &str = "efi-vars.fd";
+
+/// Puts a copy of the firmware variables at `source` beside the note of the Windows image
+/// `name`, whole or not at all. Called with the store's lock held, before the note is written.
+pub(crate) fn write_variables(store: &Store, name: &str, source: &Path) -> Result<()> {
+    let folder = directory(store);
+    std::fs::create_dir_all(&folder).at("create", &folder)?;
+    let destination = variables(store, name);
+    let partial = folder.join(format!(".{name}.{VARIABLES}.new"));
+    std::fs::copy(source, &partial).at("copy", source)?;
+    std::fs::File::open(&partial)
+        .and_then(|file| file.sync_all())
+        .at("write", &partial)?;
+    std::fs::rename(&partial, &destination).at("write", &destination)?;
+    layers::sync_folder(&folder)
+}
+
+/// Removes the image's note, and what is beside it. Called with the store's lock held.
 pub(crate) fn remove(store: &Store, name: &str) -> Result<()> {
     let note = path(store, name);
     std::fs::remove_file(&note).at("delete", &note)?;
+    match std::fs::remove_file(variables(store, name)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).at("delete", &variables(store, name));
+        }
+        _ => {}
+    }
     layers::sync_folder(&directory(store))
 }
 
-/// Gives the image another name. Called with the store's lock held.
+/// Gives the image another name, and has the images built on it name it as their base. Called
+/// with the store's lock held.
 pub(crate) fn rename(store: &Store, image: &SavedImage, name: &str) -> Result<()> {
     if image.os == GuestOs::Macos {
         let source = mac_storage::image_dir(store, &image.name);
         std::fs::rename(&source, mac_storage::image_dir(store, name)).at("rename", &source)?;
-        return layers::sync_folder(&directory(store));
+        layers::sync_folder(&directory(store))?;
+    } else {
+        let renamed = SavedImage {
+            name: name.to_string(),
+            ..image.clone()
+        };
+        // The firmware's variables first: a note without them is an image that can't be used.
+        if variables(store, &image.name).is_file() {
+            let from = variables(store, &image.name);
+            std::fs::copy(&from, variables(store, name)).at("copy", &from)?;
+        }
+        write(store, &renamed)?;
+        remove(store, &image.name)?;
     }
-    let renamed = SavedImage {
-        name: name.to_string(),
-        ..image.clone()
-    };
-    write(store, &renamed)?;
-    remove(store, &image.name)
+    for built in built_on(store, &image.name) {
+        let moved = SavedImage {
+            base: Some(name.to_string()),
+            ..built
+        };
+        if moved.os == GuestOs::Macos {
+            mac_storage::write_manifest(store, &moved)?;
+        } else {
+            write(store, &moved)?;
+        }
+    }
+    Ok(())
 }
+
+/// The images that were saved on top of `name`.
+pub(crate) fn built_on(store: &Store, name: &str) -> Vec<SavedImage> {
+    all(store)
+        .into_iter()
+        .filter(|image| image.base.as_deref() == Some(name))
+        .collect()
+}
+
+/// The names of the images that `image` is a base of: those saved on top of it, and those whose
+/// layers stand on its layer. For deleting it.
+pub(crate) fn dependents(store: &Store, image: &SavedImage) -> Vec<String> {
+    let mut names: Vec<String> = built_on(store, &image.name)
+        .into_iter()
+        .map(|built| built.name)
+        .collect();
+    if let Ok(hash) = image.hash() {
+        for other in all(store) {
+            if other.name != image.name
+                && other.os != GuestOs::Macos
+                && let Ok(top) = other.hash()
+                && top != hash
+                && layers::stands_on(store, &top, &hash)
+                && !names.contains(&other.name)
+            {
+                names.push(other.name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// How many images are saved on top of each other, down from `image`, counting itself: 0 for one
+/// that stands alone. `base` is the image it would be saved on top of.
+pub(crate) fn levels(store: &Store, base: Option<&str>) -> usize {
+    let mut levels = 0;
+    let mut next = base.map(str::to_owned);
+    // A note that was written by hand could name itself: this ends anyway.
+    while let Some(name) = next.take() {
+        if levels > MOST_LEVELS * 4 {
+            break;
+        }
+        levels += 1;
+        next = find(store, &name).ok().flatten().and_then(|found| found.base);
+    }
+    levels
+}
+
+/// How many images may be saved on top of each other.
+pub(crate) const MOST_LEVELS: usize = 16;
 
 /// What the names of automatic images start with.
 pub(crate) const AUTOMATIC_PREFIX: &str = "auto-";
@@ -274,6 +378,7 @@ mod tests {
             user: "username".into(),
             disk_size: 1 << 30,
             from: "debian-13".into(),
+            base: None,
             scripts: Vec::new(),
             key: None,
             created: 1,

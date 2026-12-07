@@ -79,15 +79,34 @@ fn failed(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Engine, what.to_string())
 }
 
-fn said(error: Retained<NSError>) -> Error {
+/// `VZErrorVirtualMachineLimitExceeded` of `VZErrorDomain`: too many machines are running.
+const LIMIT_EXCEEDED: isize = 6;
+
+/// What the framework's error says, as an error of ours: the framework's refusal to run another
+/// machine than it allows is a `limit`, which a retry gets past once one has stopped.
+fn engine_error(error: &NSError) -> Error {
+    let limit = error.code() == LIMIT_EXCEEDED && error.domain().to_string() == "VZErrorDomain";
+    if limit {
+        return Error::new(
+            ErrorCode::Limit,
+            format!(
+                "This Mac runs as many virtual Macs as it allows already ({}). Stop one, then start this one again.",
+                error.localizedDescription()
+            ),
+        );
+    }
     failed(error.localizedDescription())
+}
+
+fn said(error: Retained<NSError>) -> Error {
+    engine_error(&error)
 }
 
 fn outcome(error: *mut NSError) -> Result<()> {
     // Safety: the framework passes nil or an error that lives for the length of the call.
     match unsafe { error.as_ref() } {
         None => Ok(()),
-        Some(error) => Err(failed(error.localizedDescription())),
+        Some(error) => Err(engine_error(error)),
     }
 }
 
@@ -580,5 +599,28 @@ impl Engine for Machine {
             // A guest that doesn't listen gets no answer at all.
             Err(_) => Err(unanswered()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frameworks_limit_of_machines_is_a_limit() {
+        let error = |domain: &str, code: isize| {
+            // Safety: a domain, a code and no user information.
+            unsafe { NSError::errorWithDomain_code_userInfo(&NSString::from_str(domain), code, None) }
+        };
+        assert_eq!(
+            engine_error(&error("VZErrorDomain", LIMIT_EXCEEDED)).code,
+            ErrorCode::Limit
+        );
+        // The same number of another domain, and another number of this one, are failures.
+        assert_eq!(
+            engine_error(&error("Other", LIMIT_EXCEEDED)).code,
+            ErrorCode::Engine
+        );
+        assert_eq!(engine_error(&error("VZErrorDomain", 1)).code, ErrorCode::Engine);
     }
 }

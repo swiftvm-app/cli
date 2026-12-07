@@ -70,12 +70,16 @@ pub fn run(words: &[String], json: bool) -> Result<Done> {
     let host = Host::open()?;
     match action.as_str() {
         "save" => {
-            let arguments = Arguments::parse(words, &[], &["delete"])?;
+            let arguments = Arguments::parse(words, &[], &["delete", "on-top"])?;
             let (machine, image) = pair(&arguments, "machine", "name for the image")?;
             let mut meter = meter(json);
-            let saved = host.save_image(machine, image, arguments.flag("delete"), &mut |progress| {
-                meter.show(progress)
-            });
+            let saved = host.save_image(
+                machine,
+                image,
+                arguments.flag("delete"),
+                arguments.flag("on-top"),
+                &mut |progress| meter.show(progress),
+            );
             meter.finish();
             let saved = saved?;
             success(
