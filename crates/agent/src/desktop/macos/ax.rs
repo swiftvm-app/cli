@@ -112,7 +112,6 @@ unsafe extern "C" {
     fn CGDisplayBounds(display: u32) -> Rect;
     fn CGWindowListCopyWindowInfo(options: u32, window: u32) -> Ref;
     fn CGPreflightScreenCaptureAccess() -> u8;
-    fn CGRequestScreenCaptureAccess() -> u8;
     fn CGRectMakeWithDictionaryRepresentation(dictionary: Ref, rect: *mut Rect) -> u8;
 }
 
@@ -461,17 +460,11 @@ pub fn display() -> [i64; 2] {
     ]
 }
 
-/// Whether this program may read what is in other programs' windows. With `ask` it is listed
-/// where the user allows that, with a question.
-pub fn can_capture(ask: bool) -> bool {
+/// Whether this program may read what is in other programs' windows. Nothing here asks for it:
+/// macOS doesn't let a program that has no window of its own be listed for it by asking.
+pub fn can_capture() -> bool {
     // Safety: no arguments.
-    unsafe {
-        if ask {
-            CGRequestScreenCaptureAccess() != 0
-        } else {
-            CGPreflightScreenCaptureAccess() != 0
-        }
-    }
+    unsafe { CGPreflightScreenCaptureAccess() != 0 }
 }
 
 /// A window that is on the screen, as the system lists them: from the front to the back.

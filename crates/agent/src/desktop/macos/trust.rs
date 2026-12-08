@@ -16,10 +16,8 @@ use proto::{Error, ErrorCode};
 
 use super::ax::{self, Window};
 
-/// The pages of System Settings that list who may read the screen and work it, and who may
-/// record it.
-const ACCESSIBILITY: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-const SCREEN: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+/// The page of System Settings that lists who may read the screen and work it.
+const PAGE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 /// The program that asks the question that the system puts on the screen by itself.
 const QUESTION: &str = "universalAccessAuthWarn";
 /// What the app is called in the list of windows.
@@ -31,14 +29,15 @@ const PASSWORD: [&str; 3] = ["SecurityAgent", "authorizationhost", "coreautha"];
 static OPENED: AtomicBool = AtomicBool::new(false);
 
 /// What the host needs: whether this may, and, with `prompt`, the system asked to list this
-/// program for the first permission that is missing and its page of the settings opened, so
-/// that asking again until both are given gets through them one after the other.
+/// program, and its page of the settings opened. Only accessibility is asked for: a program
+/// without a window of its own can't be listed for recording the screen, which macOS answers
+/// with a denial that says that it doesn't prompt, and the desktop jobs don't need it.
 pub fn trust(request: &Trust) -> Result<Trusted, Error> {
     // The system's question leads to the settings and nowhere else, and lies over them.
     dismiss_question(Duration::ZERO);
     if request.prompt {
         ask()?;
-    } else if ax::is_trusted(false) && ax::can_capture(false) {
+    } else if ax::is_trusted(false) {
         put_away();
     }
     Ok(state())
@@ -49,7 +48,7 @@ pub fn state() -> Trusted {
     let (settings, sheet) = frames(&ax::windows());
     Trusted {
         accessibility: ax::is_trusted(false),
-        screen: ax::can_capture(false),
+        screen: ax::can_capture(),
         settings,
         sheet,
         display: Some(ax::display()),
@@ -58,16 +57,11 @@ pub fn state() -> Trusted {
 }
 
 fn ask() -> Result<(), Error> {
-    let page = if !ax::is_trusted(false) {
-        // Asking is what puts this program on the settings' list.
-        ax::is_trusted(true);
-        ACCESSIBILITY
-    } else if !ax::can_capture(false) {
-        ax::can_capture(true);
-        SCREEN
-    } else {
+    if ax::is_trusted(false) {
         return Ok(());
-    };
+    }
+    // Asking is what puts this program on the settings' list.
+    ax::is_trusted(true);
     dismiss_question(Duration::from_secs(3));
     let (settings, sheet) = frames(&ax::windows());
     if sheet {
@@ -75,7 +69,7 @@ fn ask() -> Result<(), Error> {
         return Ok(());
     }
     let opened = Command::new("/usr/bin/open")
-        .arg(page)
+        .arg(PAGE)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -101,6 +95,8 @@ fn ask() -> Result<(), Error> {
     }
     // A window is there before what is in it.
     std::thread::sleep(Duration::from_millis(1500));
+    // The system's question may come up late, over the window, in the way of the switch.
+    dismiss_question(Duration::from_secs(2));
     Ok(())
 }
 

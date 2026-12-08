@@ -55,23 +55,31 @@ fn main() {
 ///
 /// A release signs with the certificate that `SIGN_IDENTITY` names, the same for every build,
 /// so the allowance stays when a newer build replaces the agent, as it does in every guest
-/// that updates. Without it the signature is ad hoc, which is made of the program's own hash:
-/// each local build's agent is another program to macOS, and a guest has to allow it again.
-/// The certificate is never used unless `SIGN_IDENTITY` is set.
+/// that updates. Without it the signature is ad hoc, and macOS would know the program by its own
+/// hash: each local build would be another program, with the allowance of the one before left
+/// in the list but not matching it. So an ad hoc signature gets a requirement of its own, the
+/// identifier alone, which the next build meets too. That lets any program with the identifier
+/// have the allowance, which is no harm in a guest that is made for trying things, and a
+/// release doesn't do it. The certificate is never used unless `SIGN_IDENTITY` is set.
 fn sign_macos_agent(root: &Path, program: &Path) {
     println!("cargo::rerun-if-env-changed=SIGN_IDENTITY");
     let identity = std::env::var("SIGN_IDENTITY")
         .ok()
         .filter(|identity| !identity.is_empty());
+    let identifier = format!("app.swiftvm.{}-agent", product_name(root));
     let mut command = Command::new("codesign");
     command
         .args(["--force", "--options", "runtime", "--identifier"])
-        .arg(format!("app.swiftvm.{}-agent", product_name(root)))
+        .arg(&identifier)
         .arg("--sign")
         .arg(identity.as_deref().unwrap_or("-"));
-    // An ad hoc signature can't carry Apple's timestamp.
     if identity.is_some() {
         command.arg("--timestamp");
+    } else {
+        // An ad hoc signature can't carry Apple's timestamp.
+        command
+            .arg("-r")
+            .arg(format!("=designated => identifier \"{identifier}\""));
     }
     command.arg(program);
     let status = command.status().expect("codesign can be started");
