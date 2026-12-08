@@ -201,7 +201,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "allow",
                 "<machine> --password <password>",
-                "Let the guest tools of a Mac read and work its screen: switch on Accessibility and Screen Recording for them in System Settings, with the account's password. The grant stays in the machine's disk, and in images saved from it.",
+                "Let the guest tools of a Mac read and work its screen: switch on Accessibility for them in System Settings, with the account's password. The grant stays in the machine's disk, and in images saved from it.",
             ),
             (
                 "type",
@@ -734,7 +734,7 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
         )),
         "allow" => {
             sections.push(ui.wrap(
-                "macOS lets a program read what is on a screen as a tree of its parts, and work it, only when someone at that screen allows it in System Settings and gives the account's password. This does what that someone would: it opens the list of what may do so, turns the switch on for the guest tools, and types the password where macOS asks for it, using the machine's screen and keyboard. It checks with the guest tools that it took. Only a Mac asks. Creating a Mac with --password does this when its setup is done, so a machine made from an image saved from it needs nothing.",
+                "macOS lets a program read what is on a screen as a tree of its parts, and work it, only when someone at that screen allows it in System Settings and gives the account's password. This does what that someone would: it opens the list of what may do so, turns the switch on for the guest tools, and types the password where macOS asks for it, using the machine's screen and keyboard. It checks with the guest tools that it took. Screen Recording is not asked for: macOS doesn't let a program ask for it, and the screen is read from the host. Only a Mac asks. Creating a Mac with --password does this when its setup is done, so a machine made from an image saved from it needs nothing.",
                 "",
                 "",
             ));

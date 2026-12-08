@@ -14,8 +14,12 @@ use proto::desktop::Trusted;
 use crate::elements::Rect;
 use crate::{Button, Error, ErrorCode, GuestOs, Host, Result, Session, ocr};
 
-/// What System Settings calls the line of the agent in its lists: the name of the program.
-const LISTED_NAME: &str = "swiftvm-agent";
+/// What System Settings calls the line of the agent in its lists: the identifier it is signed
+/// with, `app.swiftvm.svm-agent`. Its text is read off the pixels, so only the part that is the
+/// agent's own is looked for.
+fn listed_name() -> String {
+    format!("{}-agent", proto::NAME.to_lowercase())
+}
 /// How far in from the window's right edge the middle of a line's switch is, in points: the
 /// window's margin, the list's own, and half the switch.
 const SWITCH_INSET: f64 = 49.0;
@@ -87,7 +91,7 @@ impl Host {
         }
         let session = self.session(name)?;
         let mut state = session.trust(false)?;
-        if state.accessibility && state.screen {
+        if state.accessibility {
             return Ok(());
         }
         // A guest that had nothing to do has turned its display off, and shows no settings on it.
@@ -104,39 +108,26 @@ impl Host {
             }
         }
         for _ in 0..ROUNDS {
-            if state.accessibility && state.screen {
+            if state.accessibility {
                 break;
             }
-            let wanted = if state.accessibility {
-                "Screen Recording"
-            } else {
-                "Accessibility"
-            };
-            say(&format!("Allowing {wanted}"));
+            say("Allowing Accessibility");
             state = session.trust(true)?;
-            if state.accessibility && state.screen {
+            if state.accessibility {
                 break;
             }
             self.turn_on(name, &session, password, state)?;
-            state = wait_for(&session, Duration::from_secs(4), |state| {
-                state.accessibility && state.screen
-            })?;
+            state = wait_for(&session, Duration::from_secs(4), |state| state.accessibility)?;
         }
-        let state = wait_for(&session, Duration::from_secs(10), |state| {
-            state.accessibility && state.screen
-        })?;
+        let state = wait_for(&session, Duration::from_secs(10), |state| state.accessibility)?;
         // Settings has done its work, and is in the way of whatever comes next.
         _ = self.press_keys(name, &["cmd+q".to_string()]);
-        if state.accessibility && state.screen {
+        if state.accessibility {
             return Ok(());
         }
-        let missing = match (state.accessibility, state.screen) {
-            (false, false) => "Accessibility and Screen Recording",
-            (false, true) => "Accessibility",
-            _ => "Screen Recording",
-        };
         Err(failed(format!(
-            "The switch for the agent didn't stay on, so {missing} isn't allowed. In the guest, turn on {LISTED_NAME} under System Settings > Privacy & Security.",
+            "The switch for the agent didn't stay on, so Accessibility isn't allowed. In the guest, turn on {} under System Settings > Privacy & Security.",
+            listed_name()
         )))
     }
 
@@ -157,12 +148,13 @@ impl Host {
             let deadline = Instant::now() + Duration::from_secs(15);
             let place = loop {
                 if let Some(frame) = state.settings {
+                    let listed = listed_name();
                     let window = rect(frame);
                     let picture = self.screenshot(name)?;
                     let found = ocr::lines(&picture).and_then(|lines| {
                         lines
                             .into_iter()
-                            .find(|line| line.text.to_lowercase().contains(LISTED_NAME))
+                            .find(|line| line.text.to_lowercase().contains(&listed))
                     });
                     if let Some(line) = found
                         && let Some(place) = switch_place(line.frame, window)
@@ -172,7 +164,8 @@ impl Host {
                 }
                 if Instant::now() >= deadline {
                     return Err(failed(format!(
-                        "System Settings in \"{name}\" doesn't show {LISTED_NAME} in its list. If something lies over the window, or the screen is locked, see to that and try again."
+                        "System Settings in \"{name}\" doesn't show {} in its list. If something lies over the window, or the screen is locked, see to that and try again.",
+                        listed_name()
                     )));
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -180,13 +173,13 @@ impl Host {
             };
             self.click(name, place.0, place.1, Button::Left, 1)?;
             state = wait_for(session, Duration::from_secs(4), |state| {
-                (state.accessibility && state.screen) || state.sheet
+                (state.accessibility) || state.sheet
             })?;
         }
-        if state.sheet && !(state.accessibility && state.screen) {
+        if state.sheet && !state.accessibility {
             // The question is there before it listens: what is typed while it still slides into
-            // place is lost, and the rest is no password.
-            std::thread::sleep(Duration::from_millis(1500));
+            // place is lost, and the rest goes to the settings' sidebar instead.
+            std::thread::sleep(Duration::from_secs(3));
             self.type_text(name, password)?;
             self.press_keys(name, &["Return".to_string()])?;
             let after = wait_for(session, Duration::from_secs(15), |state| !state.sheet)?;
