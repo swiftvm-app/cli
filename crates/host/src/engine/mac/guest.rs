@@ -13,7 +13,9 @@ const IDENTIFIER: &str = "machine-identifier.bin";
 const DISPLAY: (isize, isize, isize) = (1920, 1200, 144);
 
 /// How many pixels of the display make one of the guest's points, which is the unit that a look
-/// counts in and a click is placed in. It is what the guest does with this density.
+/// counts in and a click is placed in. It is what the guest does with this density, and is only
+/// what is said until the guest's own agent says how large its display is in points: the machine's
+/// process counts by that when it has it.
 pub(crate) const DISPLAY_SCALE: f64 = 2.0;
 
 pub(crate) fn mac_supported() -> bool {

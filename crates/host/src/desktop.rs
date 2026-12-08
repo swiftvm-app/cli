@@ -355,32 +355,7 @@ impl Host {
     /// Runs one of the agent's desktop jobs ([`Job::Elements`], [`Job::Act`], [`Job::Trust`]) and
     /// returns what it printed: a document of [`proto::desktop`] for the first and the last.
     pub fn desktop_job(&self, name: &str, job: &proto::agent::Job) -> Result<Vec<u8>> {
-        let directory = self.store().find(name)?;
-        let (stream, _) = guest::start(&directory, job).map_err(|error| match error.code {
-            // An agent that this program would have replaced, had it been able to.
-            ErrorCode::Protocol if error.message.contains("doesn't know this job") => Error::new(
-                ErrorCode::Unsupported,
-                "The guest's agent is older than this program and couldn't be replaced, so it can't read the desktop. Stop the machine and start it again to update it.",
-            ),
-            _ => error,
-        })?;
-        let (mut output, mut errors) = (Vec::new(), Vec::new());
-        let ended = proto::agent::run_job(&stream, None, &mut output, &mut errors)?;
-        if let Some(error) = ended.error {
-            return Err(error);
-        }
-        if !ended.success() {
-            let said = String::from_utf8_lossy(&errors).trim().to_string();
-            return Err(Error::new(
-                ErrorCode::Guest,
-                if said.is_empty() {
-                    "The guest couldn't do it, and said nothing about why.".to_string()
-                } else {
-                    said
-                },
-            ));
-        }
-        Ok(output)
+        run_desktop_job(&self.store().find(name)?, job)
     }
 
     /// Waits until the screen has stopped changing, for `timeout` at most. Says whether it did.
@@ -476,5 +451,69 @@ impl Host {
     pub fn set_clipboard(&self, name: &str, text: &str) -> Result<()> {
         self.in_session(name, CLIPBOARD_SET, &[], Some(text.to_string()))
             .map(drop)
+    }
+}
+
+/// Runs one of the agent's desktop jobs in the machine whose folder is `directory`.
+pub(crate) fn run_desktop_job(directory: &std::path::Path, job: &proto::agent::Job) -> Result<Vec<u8>> {
+    let (stream, _) = guest::start(directory, job).map_err(|error| match error.code {
+        // An agent that this program would have replaced, had it been able to.
+        ErrorCode::Protocol if error.message.contains("doesn't know this job") => Error::new(
+            ErrorCode::Unsupported,
+            "The guest's agent is older than this program and couldn't be replaced, so it can't read the desktop. Stop the machine and start it again to update it.",
+        ),
+        _ => error,
+    })?;
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let ended = proto::agent::run_job(&stream, None, &mut output, &mut errors)?;
+    if let Some(error) = ended.error {
+        return Err(error);
+    }
+    if !ended.success() {
+        let said = String::from_utf8_lossy(&errors).trim().to_string();
+        return Err(Error::new(
+            ErrorCode::Guest,
+            if said.is_empty() {
+                "The guest couldn't do it, and said nothing about why.".to_string()
+            } else {
+                said
+            },
+        ));
+    }
+    Ok(output)
+}
+
+/// How many pixels make a point, from the width of the display in pixels and in points: a whole
+/// number where it is near one, as a display's density is. `None` if the guest says nothing
+/// that can be used.
+pub(crate) fn scale_of(pixels: u32, points: i64) -> Option<f64> {
+    if pixels == 0 || points <= 0 {
+        return None;
+    }
+    let scale = f64::from(pixels) / points as f64;
+    if !(1.0..=8.0).contains(&scale) {
+        return None;
+    }
+    let whole = scale.round();
+    Some(if (scale - whole).abs() < 0.03 {
+        whole
+    } else {
+        (scale * 100.0).round() / 100.0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_of;
+
+    #[test]
+    fn the_scale_is_the_pixels_over_the_points_the_guest_counts() {
+        assert_eq!(scale_of(2048, 1024), Some(2.0));
+        assert_eq!(scale_of(1920, 1920), Some(1.0));
+        assert_eq!(scale_of(1920, 1280), Some(1.5));
+        // Nothing the guest said, or nothing that could be true.
+        assert_eq!(scale_of(2048, 0), None);
+        assert_eq!(scale_of(0, 1024), None);
+        assert_eq!(scale_of(100, 1024), None);
     }
 }

@@ -89,6 +89,10 @@ struct Service {
     shared: Arc<Shared>,
     /// Requests that haven't been answered yet.
     answering: AtomicUsize,
+    /// The width of the display in pixels and the scale that the guest's size in points gave it.
+    points: Mutex<Option<(u32, f64)>>,
+    /// When the guest was last asked how large its display is in points.
+    points_asked: Mutex<Option<Instant>>,
 }
 
 struct Shared {
@@ -233,7 +237,7 @@ impl Service {
         }
         let frame = self.engine.frame()?;
         let png = crate::png::encode(frame.size.width, frame.size.height, &frame.rgb);
-        Ok((frame.size, png))
+        Ok((self.counted(frame.size), png))
     }
 
     /// Sends events to the guest's keyboard and pointer.
@@ -241,7 +245,50 @@ impl Service {
         if self.os == GuestOs::Linux {
             return self.screen.input(events);
         }
-        self.engine.input(events)
+        self.engine.input(events).map(|size| self.counted(size))
+    }
+
+    /// `size` with its pixels counted in points as the guest counts them, which a Mac says: its
+    /// agent tells how large the main display is in points, and the picture's width over that
+    /// is the scale. What the engine said stands where the guest says nothing yet, and is asked
+    /// again a little later.
+    fn counted(&self, size: ScreenSize) -> ScreenSize {
+        if self.os != GuestOs::Macos {
+            return size;
+        }
+        if let Some((pixels, scale)) = *self.points.lock().unwrap()
+            && pixels == size.width
+        {
+            return ScreenSize { scale, ..size };
+        }
+        if self
+            .points_asked
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return size;
+        }
+        *self.points_asked.lock().unwrap() = Some(Instant::now());
+        let measured = crate::Config::load(&self.directory)
+            .ok()
+            .and_then(|config| {
+                let job = proto::agent::Job::Trust(proto::agent::Trust {
+                    user: config.user,
+                    prompt: false,
+                });
+                crate::desktop::run_desktop_job(&self.directory, &job).ok()
+            })
+            .and_then(|said| serde_json::from_slice::<proto::desktop::Trusted>(&said).ok())
+            .and_then(|trusted| trusted.display)
+            .and_then(|display| crate::desktop::scale_of(size.width, display[0]));
+        match measured {
+            Some(scale) => {
+                *self.points.lock().unwrap() = Some((size.width, scale));
+                ScreenSize { scale, ..size }
+            }
+            None => size,
+        }
     }
 
     /// Answers the requests of one connection.
@@ -751,6 +798,8 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         screen: Screen::new(directory),
         shared,
         answering: AtomicUsize::new(0),
+        points: Mutex::new(None),
+        points_asked: Mutex::new(None),
         unmounted: AtomicBool::new(true),
         stale: AtomicBool::new(false),
     });
