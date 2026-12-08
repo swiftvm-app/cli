@@ -14,15 +14,15 @@ apt_get() {
     apt-get -y -o DPkg::Lock::Timeout=900 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-# desktop_install <title> <packages>: installs the desktop's packages with the VNC server, and
-# what @NAME@ opens things and reads the clipboard with.
+# desktop_install <title> <packages>: installs the desktop's packages with the VNC server, what
+# @NAME@ opens things and reads the clipboard with, and what it reads the desktop's parts with.
 desktop_install() {
     title=$1
     packages=$2
     case $ID in
-        arch | archarm) packages="$packages tigervnc xorg-xauth xclip xdg-utils" ;;
-        fedora) packages="$packages tigervnc-server xorg-x11-xauth xclip xdg-utils" ;;
-        *) packages="$packages tigervnc-standalone-server xauth dbus-x11 xclip xdg-utils" ;;
+        arch | archarm) packages="$packages tigervnc xorg-xauth xclip xdg-utils at-spi2-core python-gobject" ;;
+        fedora) packages="$packages tigervnc-server xorg-x11-xauth xclip xdg-utils at-spi2-core python3-gobject" ;;
+        *) packages="$packages tigervnc-standalone-server xauth dbus-x11 xclip xdg-utils at-spi2-core python3-gi gir1.2-atspi-2.0" ;;
     esac
 
     if command -v pacman > /dev/null; then
@@ -92,6 +92,14 @@ desktop_finish() {
         exit 1
     fi
 
+    # The toolkits describe themselves to the desktop's accessibility, which `look` reads: GTK
+    # by its setting, Qt and Java by the variables that the session below sets.
+    if [ -d /usr/share/glib-2.0/schemas ]; then
+        printf '[org.gnome.desktop.interface]\ntoolkit-accessibility=true\n' \
+            > /usr/share/glib-2.0/schemas/90_@NAME@-accessibility.gschema.override
+        glib-compile-schemas /usr/share/glib-2.0/schemas > /dev/null 2>&1 || true
+    fi
+
     home=/usr/local/lib/@NAME@/desktop
     mkdir -p "$home"
     cat > "$home/session" << 'END'
@@ -134,11 +142,14 @@ until [ -S /tmp/.X11-unix/X0 ]; do
     waited=$((waited + 1))
 done
 export DISPLAY=:0
+# What draws the screen describes it to the accessibility bus, for `look`.
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1
 if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
     # The account's own bus, which systemd keeps: what it starts finds the screen too.
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     dbus-update-activation-environment --systemd DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP \
-        XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_SESSION_CLASS 2> /dev/null || true
+        XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_SESSION_CLASS \
+        QT_LINUX_ACCESSIBILITY_ALWAYS_ON QT_ACCESSIBILITY ACCESSIBILITY_ENABLED GNOME_ACCESSIBILITY 2> /dev/null || true
     exec sh -c "$command"
 fi
 exec dbus-run-session -- sh -c "$command"
