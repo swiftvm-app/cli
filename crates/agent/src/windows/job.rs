@@ -51,11 +51,11 @@ const MSV1_0: &str = "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0";
 /// The exit code of a command that its job ended.
 const ENDED: u32 = 1;
 
-fn failed(what: &str, error: io::Error) -> Error {
+pub(crate) fn failed(what: &str, error: io::Error) -> Error {
     Error::new(ErrorCode::Io, format!("Couldn't {what}: {error}."))
 }
 
-fn last_error() -> io::Error {
+pub(crate) fn last_error() -> io::Error {
     io::Error::last_os_error()
 }
 
@@ -257,7 +257,10 @@ fn variable_value<'a>(variables: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// The account's own environment, as a sign-in gives it, with `added`: `NAME=value` each.
-fn environment(token: &OwnedHandle, added: &BTreeMap<String, String>) -> Result<Vec<String>, Error> {
+pub(crate) fn environment(
+    token: &OwnedHandle,
+    added: &BTreeMap<String, String>,
+) -> Result<Vec<String>, Error> {
     for (name, value) in added {
         if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
             return Err(Error::new(
@@ -297,7 +300,7 @@ fn environment(token: &OwnedHandle, added: &BTreeMap<String, String>) -> Result<
 }
 
 /// `variables` as CreateProcess takes them.
-fn environment_block(variables: &[String]) -> Vec<u16> {
+pub(crate) fn environment_block(variables: &[String]) -> Vec<u16> {
     let mut block: Vec<u16> = Vec::new();
     for variable in variables {
         block.extend(variable.encode_utf16());
@@ -361,7 +364,7 @@ struct Child {
 }
 
 /// Inheritable copies of the child's ends of its pipes, which only it inherits.
-fn inheritable(handle: impl Into<OwnedHandle>) -> io::Result<OwnedHandle> {
+pub(crate) fn inheritable(handle: impl Into<OwnedHandle>) -> io::Result<OwnedHandle> {
     let handle = handle.into();
     // Safety: a handle that this program owns.
     if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
