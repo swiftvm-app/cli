@@ -556,15 +556,25 @@ impl<'a> Desktop<'a> {
                         _ => true,
                     }
             });
-            // Windows tells a dialog twice: by itself, and in the window it belongs to.
-            let is_told = entry.identifier.is_none()
-                && frame.is_some()
-                && entries.iter().any(|told| {
+            // A window may be told twice: by itself, and in the application it belongs to. Two parts
+            // that say the same in the same place are one.
+            let told = if frame.is_some() {
+                entries.iter().position(|told| {
                     told.role == entry.role
+                        && told.identifier == entry.identifier
                         && told.name == entry.name
                         && told.frame == entry.frame
-                        && told.value == entry.value
-                });
+                })
+            } else {
+                None
+            };
+            if let Some(told) = told {
+                // What the second says that the first doesn't, the first has.
+                if entries[told].value.is_none() {
+                    entries[told].value = entry.value.clone();
+                }
+            }
+            let is_told = told.is_some();
             if !repeats_holder && !is_told {
                 child_depth = depth + 1;
                 if entry.name.is_some() && !is_window(&part.role) {
@@ -634,12 +644,9 @@ impl<'a> Desktop<'a> {
         } else {
             return None;
         };
-        // Nameless parts are only worth a line if they can be used, or have the keyboard.
-        let worth = name.is_some()
-            || value.is_some()
-            || identifier.is_some()
-            || INTERACTIVE.contains(&role.as_str())
-            || states.iter().any(|state| state == "focused");
+        // Nameless parts are only worth a line if they can be used.
+        let worth =
+            name.is_some() || value.is_some() || identifier.is_some() || INTERACTIVE.contains(&role.as_str());
         worth.then(|| Entry {
             application: application.to_string(),
             role,

@@ -61,9 +61,15 @@ fn wait_for(
 ) -> Result<Trusted> {
     let deadline = Instant::now() + patience;
     loop {
-        let state = session.trust(false)?;
-        if condition(&state) || Instant::now() >= deadline {
-            return Ok(state);
+        // An agent that is busy, or restarting its helper, as it does after a login, answers
+        // again in a moment.
+        match session.trust(false) {
+            Ok(state) if condition(&state) || Instant::now() >= deadline => return Ok(state),
+            Ok(_) => {}
+            Err(error)
+                if matches!(error.code, ErrorCode::Guest | ErrorCode::Io | ErrorCode::TimedOut)
+                    && Instant::now() < deadline => {}
+            Err(error) => return Err(error),
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -90,7 +96,7 @@ impl Host {
             ));
         }
         let session = self.session(name)?;
-        let mut state = session.trust(false)?;
+        let mut state = wait_for(&session, Duration::from_secs(20), |_| true)?;
         if state.accessibility {
             return Ok(());
         }

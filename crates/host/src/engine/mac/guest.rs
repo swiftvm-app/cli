@@ -14,7 +14,7 @@ const DISPLAY: (isize, isize, isize) = (1920, 1200, 144);
 
 /// How many pixels of the display make one of the guest's points, which is the unit that a look
 /// counts in and a click is placed in. It is what the guest does with this density.
-pub(crate) const DISPLAY_SCALE: f64 = 1.0;
+pub(crate) const DISPLAY_SCALE: f64 = 2.0;
 
 pub(crate) fn mac_supported() -> bool {
     // Safety: class query, available on all supported hosts.
