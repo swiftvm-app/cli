@@ -513,6 +513,27 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
         "disk" => return disk::run(words, json),
         "vnc" => return desktop::run(command, words, json),
         command if screen::COMMANDS.contains(&command) => return screen::run(command, words, json),
+        "allow" => {
+            let arguments = Arguments::parse(words, &["password"], &[])?;
+            let name = arguments.subject("machine")?;
+            let Some(password) = arguments.value("password") else {
+                return Err(invalid(
+                    "Say the account's password: allow <machine> --password <password>.",
+                ));
+            };
+            let host = Host::open()?;
+            // What is being done goes to the error output, so that the result stays clean.
+            let mut said = |step: &str| {
+                if json {
+                    json_note(json!({ "progress": "allowing", "step": step }));
+                } else {
+                    eprintln!("{step}...");
+                }
+            };
+            host.allow(name, &password, &mut said)?;
+            say(format!("{name} lets its guest tools read and work its screen."));
+            Ok(json!({ "allowed": name }))
+        }
         "mcp" => return mcp::run(words),
         "watch" => return watch::run(words, json),
         _ => Err(invalid(format!(

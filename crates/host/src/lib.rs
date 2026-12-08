@@ -4,6 +4,7 @@
 //! programs may read and change at the same time, and each running machine has a process of its
 //! own ([`process`]) that is reached over a socket. [`Host`] puts the two together.
 
+mod allow;
 mod client;
 mod console;
 mod desktop;

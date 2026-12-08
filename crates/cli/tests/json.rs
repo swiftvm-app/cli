@@ -419,3 +419,72 @@ fn legacy_settings_boot_as_linux_and_refuse_a_native_mac_window() {
     assert_eq!(result["error"]["code"], "unsupported");
     std::fs::remove_dir_all(store).unwrap();
 }
+
+#[test]
+fn screen_commands_end_with_the_status_that_says_how() {
+    let status = |test: &str, words: &[&str]| {
+        let (output, value) = run(test, words);
+        (output.status.code(), value["error"]["code"].clone())
+    };
+    // A machine that isn't there can't be asked.
+    assert_eq!(
+        status("look-gone", &["look", "nothing", "--json"]),
+        (Some(125), json!("not-found"))
+    );
+    assert_eq!(
+        status("click-gone", &["click", "nothing", "12", "--json"]),
+        (Some(125), json!("not-found"))
+    );
+    assert_eq!(
+        status(
+            "until-gone",
+            &["until", "nothing", "--text", "Done", "--timeout", "1", "--json"]
+        ),
+        (Some(125), json!("not-found"))
+    );
+    // A command line that is wrong is, before anything is done.
+    assert_eq!(
+        status("click-bare", &["click", "nothing", "--json"]),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status(
+            "until-two",
+            &["until", "nothing", "--text", "a", "--gone", "b", "--json"]
+        ),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status(
+            "then-bad",
+            &["click", "nothing", "12", "--then", "nonsense", "--json"]
+        ),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status("look-bare", &["look", "--json"]),
+        (Some(2), json!("invalid-argument"))
+    );
+}
+
+#[test]
+fn a_chain_that_fails_says_how_far_it_came() {
+    let (output, value) = run(
+        "then-down",
+        &["look", "nothing", "--then", "click", "12", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(125));
+    assert_eq!(value["steps"], json!([]));
+    assert_eq!(value["failed"], 0);
+    assert_eq!(value["error"]["code"], "not-found");
+}
+
+#[test]
+fn allow_needs_a_mac_and_its_password() {
+    let (output, value) = run("allow-bare", &["allow", "nothing", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(value["error"]["code"], "invalid-argument");
+    let (output, value) = run("allow-gone", &["allow", "nothing", "--password", "x", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(value["error"]["code"], "not-found");
+}

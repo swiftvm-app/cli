@@ -75,7 +75,7 @@ svm ssh dev-mac
 svm stop dev-mac
 ```
 
-Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Programs run from a read-only share if they are signed, as on any Apple silicon Mac, and if the file has no `com.apple.quarantine` attribute: Gatekeeper kills a quarantined one, and nothing in the guest can lift that. Run `xattr -dr com.apple.quarantine <folder>` on this computer. macOS allows two macOS machines at once: a third `start` fails with the error code `limit`. Image archive transfer and VNC desktop commands currently support Linux guests.
+Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Programs run from a read-only share if they are signed, as on any Apple silicon Mac, and if the file has no `com.apple.quarantine` attribute: Gatekeeper kills a quarantined one, and nothing in the guest can lift that. Run `xattr -dr com.apple.quarantine <folder>` on this computer. macOS allows two macOS machines at once: a third `start` fails with the error code `limit`. Image archive transfer works for Linux and Mac guests. The desktop commands (`screenshot`, `look`, `click` and the others, [below](#see-and-work-a-guests-desktop)) work for a Mac that has been allowed to be read: see `svm allow`.
 
 When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
 
@@ -106,11 +106,39 @@ svm ssh win
 svm stop win
 ```
 
-Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts and nested virtualization don't, yet. `exec` and `cp` run as the machine's account: `--user` takes another real account of the guest, not `root` or `SYSTEM`. Programs on a shared folder run, also from a read-only one, which refuses every change.
+Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines have no `--gui` and no VNC socket, but their screen is shown and worked by the desktop commands ([below](#see-and-work-a-guests-desktop)): a new machine signs its account in by itself, so that there is a desktop to look at. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts and nested virtualization don't, yet. `exec` and `cp` run as the machine's account: `--user` takes another real account of the guest, not `root` or `SYSTEM`. Programs on a shared folder run, also from a read-only one, which refuses every change.
 
 `image save` works for Windows too, and `create <image>` makes a machine of it. A new machine starts with its own name and machine GUID, and restarts once to take the name: `wait` returns after that. It keeps the security identifier (SID) of the machine that was saved, so don't join such machines to a domain.
 
 `image save --on-top` saves only what the machine wrote since it was made, on top of the image it was made from, for Linux, Windows and Mac machines alike. That takes the time and room of what was written, not of the whole disk. An image that others are built on can't be deleted. Up to 16 images can be saved on top of each other: [the API document](docs/api.md#images-on-top-of-others) has the limits and what reading through them costs.
+
+## See and work a guest's desktop
+
+The desktop commands work the same for macOS, Windows and Linux guests. A Linux guest needs a desktop, which a setup script gives it: `svm create ubuntu-24.04 --name dev --script xfce`.
+
+`look` lists what is on the screen as numbered elements, read through the guest's own accessibility (AX on macOS, UI Automation on Windows, AT-SPI on Linux), and the other commands act on them by that number, by what they say, or by their accessibility id:
+
+```sh
+svm look dev
+# dev · Linux · screen 1280x800 · look 1
+# apps: mousepad*, xfce4-panel
+# [21] window "Untitled 1 - Mousepad" 0,27 650x514
+# [22] menu "File" 5,56 39x27
+# [28] textfield focused 6,86 638x447
+
+svm click dev File --then look --changes     # open a menu, and show only what changed
+svm click dev 22                             # by number from the last look
+svm click dev '#settings-save'               # by accessibility id, exact
+svm focus dev 28 --then key dev Return       # give the keyboard to a part, then press a key
+svm set dev 28 "hello"                       # replace what a text field holds
+svm until dev --text "Saved" --timeout 10    # wait for the screen, not the machine
+```
+
+Places are in points, from the top left of the screen: pixels on Linux and Windows, and half of them on a Retina Mac. `screenshot --json` gives the `scale` that turns the pixels of the picture into points, and `look --image` saves a picture whose pixels are points. A number stays with its element from one look to the next and is never given to another. A text or an id that fits several elements fails, and lists their numbers. A number is read again before it is used, and fails if its element has gone: it never clicks somewhere else. Where accessibility says nothing, as at a login screen, `look --ocr` reads the pixels (Vision on a Mac, `tesseract` elsewhere).
+
+`--then` strings steps together in one process, for the same machine: `svm click dev 12 --then type hello --then key Return --then look --changes`. A command ends with 0 when it is done, 1 when a step failed, 124 when `until` ran out of time, and 125 when the machine couldn't be asked.
+
+A Mac only lets a program read its screen once someone at it allows that in System Settings. `svm create macos --password ...` does it when the machine is set up, and the grant stays in the saved image, so machines made from it need nothing. For another Mac: `svm allow dev --password <password>`. The grant is attached to the guest tools' signature, so tools replaced by an ad hoc build need it again.
 
 ## Release
 

@@ -12,7 +12,7 @@ svm <command> [arguments] --json
 |---|---|
 | Standard output | One JSON document on one line: the result, or an error. `watch` and `forward` are the exceptions below |
 | Standard error | Progress, one JSON object per line, from the commands that report it. Nothing else, except from `console` and `ssh`, which connect a terminal |
-| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. `exec` ends as a shell would: the command's status (1 for a Windows status that is a non-zero multiple of 256), 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
+| Exit status | 0: done. 1: failed. 2: the command line was wrong. `disk check` ends with 1 when a layer is damaged. The commands of [the desktop](#the-desktop) also end with 124 when a wait ran out of time and 125 when the machine couldn't be asked. `exec` ends as a shell would: the command's status (1 for a Windows status that is a non-zero multiple of 256), 128 plus the signal that ended it, 124 when it ran out of time, and 1 when it couldn't be run |
 
 `--json` can go anywhere before `--`. What follows `--` belongs to the guest command.
 
@@ -40,6 +40,7 @@ svm <command> [arguments] --json
 | `io` | A file or a socket failed |
 | `guest` | The guest's agent doesn't answer, or nothing in the guest listens on the port |
 | `timed-out` | It took longer than it was given |
+| `ambiguous` | A text or an id on a guest's screen fits several elements, and nothing was done. The message lists their numbers. Exit status 1 |
 | `in-use` | An image that machines or other images are built on |
 | `limit` | A limit of this computer that frees up when something stops. A third Mac `start`ed while two run: try again once one has stopped. Exit status 1 |
 
@@ -223,8 +224,8 @@ What the agent in a running guest reports:
 | `image export <image> <file>` | `{"exported": "<image>", "file": "<file>"}` |
 | `image import <file>` | `{"image": Image}`. Reports progress |
 | `vnc <machine>` | `{"socket": "<path>"}`. See [The screen](#the-screen) |
-| `screenshot <machine> [<file>]` | `{"path": "<file>", "width": 1280, "height": 800}`. With `-` as the file, the PNG goes to standard output and nothing else is printed |
-| `click`, `move`, `drag`, `scroll`, `type`, `key`, `open` | `{"clicked": [x, y]}`, `{"moved": [x, y]}`, `{"dragged": {"from": [x, y], "to": [x, y]}}`, `{"scrolled": "down"}`, `{"typed": <characters>}`, `{"pressed": ["ctrl+s"]}`, `{"opened": "<what>"}` |
+| `screenshot <machine> [<file>]` | `{"path": "<file>", "width": 1280, "height": 800, "scale": 1.0}`. The picture is in the screen's pixels. `scale` is how many of them make one point: places in every other command are in points, so a place in the picture divided by `scale` is one for them. With `-` as the file, the PNG goes to standard output and nothing else is printed |
+| `look`, `click`, `move`, `drag`, `scroll`, `focus`, `set`, `until`, `type`, `key`, `open`, `allow` | See [The desktop](#the-desktop) |
 | `clipboard <machine> [<text>]` | `{"text": "..."}` |
 | `disk info <machine>` | `{"machine": "<machine>", "layers": [...]}`: each layer's `path`, `hash`, `sealed`, `capacity`, `file_bytes`, `used_by`, `contents` |
 | `disk check <machine>` | `{"layers": [{"path": "...", "problems": [...]}]}` |
@@ -244,6 +245,32 @@ To restart `dev` through the JSON API, run `svm stop dev --json` and, after it s
 Replace your list with each line. Changes to `disk_used` and `disk_shared` alone don't produce a line, so those two can be out of date. `watch` looks once a second: a state that lasts less than a second may never show. It ends within a second of its standard output being closed, or when it is signalled. If the store can't be read, it ends with an error document, as other commands do, and exit status 1: start it again.
 
 **`forward <machine> <port>[:<guest port>]...`** prints `{"forwarding": [{"local": 8080, "guest": 80}]}` once it listens on `127.0.0.1`, then runs until it is signalled. Port 0 asks for any free port, and `local` says which one it got. A connection that can't reach the guest writes `{"error": Error}` on standard error.
+
+## The desktop
+
+`look`, `click`, `move`, `drag`, `scroll`, `focus`, `set`, `until`, `type`, `key`, `open`, `clipboard` and `screenshot` work a guest's screen, for macOS, Windows and Linux guests. Every place they take or print is in **points** from the top left of the main display: the same number as pixels on Linux and Windows, and half of them on a Retina Mac. `screenshot` says its `scale`, the pixels per point.
+
+**Targets.** `click`, `move`, `drag` (both ends), `scroll`, `focus` and `set` take a target: a number from the last `look` of that machine; what an element says (its label or its value, in any case, an exact match before a partial one, what takes a click before what only says so); `#<id>`, the accessibility id, exactly and case-sensitively; or two numbers, `x y`, a place. The last look is kept in the runtime folder, per machine. A number is read again before it is used, and is acted on where its element is now. It never acts on another element: a number whose element has gone fails with `not-found`, one that can't be told apart from others like it any more fails with `ambiguous`, and a text or an id that fits several fails with `ambiguous`, listing their numbers.
+
+**`look`** `{"machine": "dev", "system": "Linux", "width": 1280, "height": 800, "scale": 1.0, "sequence": 3, "applications": ["mousepad", "xfce4-panel"], "front": "mousepad", "elements": [Element], ...}`. `width` and `height` are the screen in points. `removed` (`[Element]`) and `changed` (numbers of elements in `elements` that were there in another state) are there with `--changes`, where `elements` holds only what is new or different. `omitted` is the number left out of a long list without `--all`, `notes` says what is unusual (accessibility wasn't available, so only the pixels were read), and `image` is the path of the picture of `--image`, whose pixels are points.
+
+An `Element`: `{"number": 12, "role": "button", "label": "Save", "id": "settings-save", "x": 640, "y": 400, "width": 80, "height": 24, "value": "...", "states": ["focused"], "application": "TextEdit", "depth": 2}`. `label`, `id` and the place are `null` when there is none. `value`, `states` (among `focused`, `selected`, `checked`, `disabled`, `expanded`, `pressed`) and `application` are left out when empty. `role` is the same on every system: `button`, `textfield`, `text`, `checkbox`, `radio`, `toggle`, `link`, `combobox`, `slider`, `menu`, `menuitem`, `tab`, `item`, `image`, `window`, `dialog`, `group` and the like, and `ocr` for what was read off the pixels. A number is never given to another element within the runtime folder's memory of a machine.
+
+| Command | Result |
+|---|---|
+| `click`, `move` | `{"clicked": [x, y], "element": Element}` or `{"moved": [x, y], "element": Element}`: the place in points, and the element that was chosen, if the target was one |
+| `drag` | `{"dragged": {"from": [x, y], "to": [x, y]}, "from": Element, "to": Element}` |
+| `scroll` | `{"scrolled": "down", "notches": 3, "element": Element}` |
+| `focus` | `{"focused": [x, y], "element": Element}` |
+| `set` | `{"set": <characters>, "element": Element}` |
+| `until` | `{"until": "“Saved” is on the screen after 1.2 s", "seconds": 1.2}`. Exit status 124 and `{"error": {"code": "timed-out", ...}}` when it ran out of time |
+| `allow <machine> --password <password>` | `{"allowed": "<machine>"}`. Reports progress on standard error: `{"progress": "allowing", "step": "..."}`. A guest that isn't a Mac is `unsupported` |
+
+**Chaining.** `--then <command> [arguments]` follows a step with another, for the same machine, in one process. The result is one document, `{"steps": [Result, ...]}`, each with `"command"` added. A step that fails ends the chain: `{"steps": [...done], "failed": <index>, "error": Error}`.
+
+**Exit status.** 0: done. 1: a step failed. 2: the command line was wrong, and nothing was done. 124: `until` ran out of time. 125: the machine couldn't be asked: it isn't running (`not-running`), its screen or agent said something that wasn't understood (`protocol`), or the engine or this computer can't do it (`unsupported`, `engine`, `limit`).
+
+**Reading.** The tree comes from the guest's accessibility through its agent: AX on macOS, UI Automation on Windows, AT-SPI on Linux. Where it says nothing, the pixels are read (`ocr` elements): with Vision on a Mac host, with `tesseract` on another one if it is installed. `until` reads text from both, and only while the screen is still. A Mac guest answers only once the agent has been allowed (`allow`): until then `look` says so in `notes` and shows what the pixels say.
 
 ## The screen
 

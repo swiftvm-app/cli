@@ -35,7 +35,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "wait",
                 "<machine> [options]",
-                "Wait for the guest to boot and finish its setup scripts.",
+                "Wait for the machine: the guest to boot, its agent to answer and its setup scripts to finish. To wait for something on its screen, use until.",
             ),
             (
                 "stop",
@@ -156,27 +156,52 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "screenshot",
                 "<machine> [<file> | -]",
-                "Save the full guest screen as a PNG. By default, print its path in the runtime folder. Use - to write the PNG to standard output.",
+                "Save the full guest screen as a PNG, in the screen's pixels. By default, print its path in the runtime folder. Use - to write the PNG to standard output. With --json, the result has width, height and scale: the pixels that make one point, 2 on a Retina Mac. Every place the commands take or print is in points, so divide a place in the picture by the scale, or take look --image, whose pixels are points.",
+            ),
+            (
+                "look",
+                "<machine> [options]",
+                "List what is on the guest's screen as numbered elements: role, label, accessibility id and place, in points. A number stays with its element from one look to the next and is what the other commands take. Where a guest's accessibility says nothing, the pixels are read.",
             ),
             (
                 "click",
-                "<machine> <x> <y> [options]",
-                "Click a pixel measured from the top left of the screen.",
+                "<machine> <target> [options]",
+                "Click an element, or a place in points from the top left of the screen.",
             ),
             (
                 "move",
-                "<machine> <x> <y>",
-                "Move the pointer to a screen coordinate.",
+                "<machine> <target>",
+                "Move the pointer to an element or a place.",
             ),
             (
                 "drag",
-                "<machine> <x> <y> <to-x> <to-y> [options]",
-                "Drag the pointer between two screen coordinates.",
+                "<machine> <target> --to <target> [options]",
+                "Drag the pointer from one element or place to another. The older form, drag <x> <y> <to-x> <to-y>, still works.",
             ),
             (
                 "scroll",
-                "<machine> [<x> <y>] up|down|left|right [<notches>]",
-                "Scroll the wheel. Defaults to three notches at the center of the screen.",
+                "<machine> [<target>] up|down|left|right [<notches>]",
+                "Scroll the wheel over an element or a place. Defaults to three notches at the center of the screen.",
+            ),
+            (
+                "focus",
+                "<machine> <target>",
+                "Give an element the keyboard, so that key Return then presses a button or opens a menu. A part that can't be given it that way is clicked.",
+            ),
+            (
+                "set",
+                "<machine> <target> <text>",
+                "Replace what a text field holds, as a person would: it takes the keyboard and its text is replaced, which is checked. '' empties it.",
+            ),
+            (
+                "until",
+                "<machine> [options]",
+                "Wait for something on the guest's screen: a text or an id to show or go. With no condition, wait for the screen to stop changing, 10 seconds at most. wait is the command that waits for the machine itself.",
+            ),
+            (
+                "allow",
+                "<machine> --password <password>",
+                "Let the guest tools of a Mac read and work its screen: switch on Accessibility and Screen Recording for them in System Settings, with the account's password. The grant stays in the machine's disk, and in images saved from it.",
             ),
             (
                 "type",
@@ -360,6 +385,29 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "image import" => &[("--name <name>", "Override the name stored in the exported image.")],
+        "look" => &[
+            (
+                "--changes",
+                "Show only what changed since the last look: + new, ~ different, - gone.",
+            ),
+            (
+                "--app <name>",
+                "Show the application whose name has this in it, in any case, rather than the one in front.",
+            ),
+            ("--all", "Show every application, rather than the one in front."),
+            (
+                "--region <x> <y> <w> <h>",
+                "Show only what is in this part of the screen, in points.",
+            ),
+            (
+                "--image[=<file>]",
+                "Also save a picture whose pixels are points, so that its places match the list. Without a file, it goes where screenshots go.",
+            ),
+            (
+                "--ocr",
+                "Also read the text off the screen's pixels where accessibility doesn't tell it. A Mac reads with Vision, other computers with tesseract if it is installed.",
+            ),
+        ],
         "click" => &[
             ("--right", "Use the right mouse button."),
             ("--middle", "Use the middle mouse button."),
@@ -367,9 +415,30 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ("--count <n>", "Click one, two or three times."),
         ],
         "drag" => &[
+            ("--to <target>", "Where to drag to."),
             ("--right", "Drag with the right mouse button."),
             ("--middle", "Drag with the middle mouse button."),
         ],
+        "until" => &[
+            (
+                "--text <text>",
+                "Wait for the text to show, in any case, whole or in part.",
+            ),
+            ("--gone <text>", "Wait for the text to go."),
+            (
+                "--id <id>",
+                "Wait for the accessibility id to show. Exact, in this case too.",
+            ),
+            ("--id-gone <id>", "Wait for the accessibility id to go."),
+            (
+                "--timeout <seconds>",
+                "Give up after this long, with exit status 124. Default 30, or 10 with no condition, which isn't a failure.",
+            ),
+        ],
+        "allow" => &[(
+            "--password <password>",
+            "The password of the account that is logged in at the guest's screen: the one the machine was created with.",
+        )],
         _ => &[],
     }
 }
@@ -388,6 +457,45 @@ fn restart_example(ui: Ui) -> String {
         ui,
         "Restart a machine",
         ui.command(&format!("{NAME} stop dev && {NAME} start dev")),
+    )
+}
+
+fn targets_section(ui: Ui) -> String {
+    section(
+        ui,
+        "Targets",
+        ui.pairs(&[
+            ("12", "The element with this number in the last look. It is read again before use, and fails if it has gone or can't be told from others like it."),
+            ("Save", "The element that says this, in any case: its label or its value. An exact match counts before a partial one, and what takes a click before what only says so. Several that remain fail, and their numbers are listed."),
+            ("'#settings-save'", "The element whose accessibility id this is, exactly. Quote it: # starts a comment in a shell."),
+            ("640 400", "A place, in points from the top left of the screen."),
+        ]),
+    )
+}
+
+fn chaining_section(ui: Ui) -> String {
+    section(
+        ui,
+        "Chaining",
+        ui.wrap(
+            "--then <command> [arguments] follows with another step of look, click, move, drag, scroll, focus, set, until, type, key, open, clipboard or screenshot, for the same machine, in the same process, so that the numbers of one look are what they were for the next. Steps run in order until one fails. With --json, one document has the result of each step in steps, and the error and the step it came from if one failed. A -- ends the words of a step, --then included.",
+            "",
+            "",
+        ),
+    )
+}
+
+fn exit_section(ui: Ui) -> String {
+    section(
+        ui,
+        "Exit status",
+        ui.pairs(&[
+            ("0", "Done."),
+            ("1", "A step failed: nothing matched, or several did, or the guest said no."),
+            ("2", "The command line was wrong. Nothing was done."),
+            ("124", "A wait ran out of time."),
+            ("125", "The machine couldn't be asked: it isn't running, its agent doesn't answer, or what it said wasn't understood."),
+        ]),
     )
 }
 
@@ -575,6 +683,63 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
             ));
         }
         "start" | "stop" => sections.push(restart_example(ui)),
+        "look" => {
+            sections.push(section(
+                ui,
+                "Lines",
+                ui.wrap(
+                    "[12] button \"Save\" #settings-save 640,400 80x24: the number, the role, the label, the accessibility id after #, and the left, top, width and height in points. With --json, each element has number, role, label, id, x, y, width, height, and value, states, application and depth where there are some. The roles read the same on every system: button, textfield, text, checkbox, menuitem, tab, link and the like, and ocr for what was read off the pixels.",
+                    "",
+                    "",
+                ),
+            ));
+            sections.push(targets_section(ui));
+            sections.push(section(
+                ui,
+                "Example",
+                [
+                    invocation(ui, "look", "dev --app TextEdit"),
+                    invocation(ui, "click", "dev 12 --then type hello --then key Return --then look --changes"),
+                ]
+                .join("\n"),
+            ));
+        }
+        "click" | "move" | "drag" | "scroll" | "focus" | "set" => {
+            sections.push(targets_section(ui));
+            sections.push(chaining_section(ui));
+            sections.push(exit_section(ui));
+        }
+        "until" => {
+            sections.push(ui.wrap(
+                "Text is looked for in the guest's accessibility and in the screen's pixels, and only when the screen is still: asking a desktop for its parts while it changes can bring it down. An id is looked for in accessibility only.",
+                "",
+                "",
+            ));
+            sections.push(chaining_section(ui));
+            sections.push(exit_section(ui));
+            sections.push(section(
+                ui,
+                "Example",
+                [
+                    invocation(ui, "click", "dev '#settings-save' --then until --id-gone settings-save"),
+                    invocation(ui, "until", "dev --text \"Saved\" --timeout 10"),
+                ]
+                .join("\n"),
+            ));
+        }
+        "wait" => sections.push(ui.wrap(
+            "wait is for the machine: it returns once the guest has booted and its setup is done. until is for its screen: it returns once something shows or goes.",
+            "",
+            "",
+        )),
+        "allow" => {
+            sections.push(ui.wrap(
+                "macOS lets a program read what is on a screen as a tree of its parts, and work it, only when someone at that screen allows it in System Settings and gives the account's password. This does what that someone would: it opens the list of what may do so, turns the switch on for the guest tools, and types the password where macOS asks for it, using the machine's screen and keyboard. It checks with the guest tools that it took. Only a Mac asks. Creating a Mac with --password does this when its setup is done, so a machine made from an image saved from it needs nothing.",
+                "",
+                "",
+            ));
+            sections.push(section(ui, "Example", invocation(ui, "allow", "dev --password secret")));
+        }
         "exec" => sections.push(section(ui, "Example", invocation(ui, "exec", "dev -- uname -a"))),
         "mcp" => {
             sections.push(section(

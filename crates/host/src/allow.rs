@@ -1,0 +1,231 @@
+//! Having a Mac guest let its agent read what is on its screen as a tree of parts, and work it.
+//!
+//! macOS takes that from someone at its screen and from nobody else: a switch in System Settings
+//! under Privacy & Security, and the account's password. This is that someone. It has the
+//! machine's own screen, pointer and keyboard, and the agent, which can't read the screen yet,
+//! knows where System Settings' window is: so it finds the line of the list that names the
+//! agent, clicks the switch at the end of it, and types the password where macOS asks for it.
+//! The grant is then asked of the agent, and not taken for done because the clicks were made.
+
+use std::time::{Duration, Instant};
+
+use proto::desktop::Trusted;
+
+use crate::elements::Rect;
+use crate::{Button, Error, ErrorCode, GuestOs, Host, Result, Session, ocr};
+
+/// What System Settings calls the line of the agent in its lists: the name of the program.
+const LISTED_NAME: &str = "swiftvm-agent";
+/// How far in from the window's right edge the middle of a line's switch is, in points: the
+/// window's margin, the list's own, and half the switch.
+const SWITCH_INSET: f64 = 49.0;
+/// Each permission takes a switch and a password. A switch that was on for an older copy of the
+/// agent goes off at the first click, so it may take another round.
+const ROUNDS: usize = 4;
+
+/// Where to click to turn the switch of the line `line` in the window `window`, in points: at
+/// the line's height, at the end of the list. `None` if the geometry can't be used.
+pub fn switch_place(line: Rect, window: Rect) -> Option<(f64, f64)> {
+    let contained = window.width > 0
+        && window.height > 0
+        && line.x >= window.x
+        && line.y >= window.y
+        && line.x + line.width <= window.x + window.width
+        && line.y + line.height <= window.y + window.height;
+    if !contained {
+        return None;
+    }
+    let x = (window.x + window.width) as f64 - SWITCH_INSET;
+    let y = line.y as f64 + line.height as f64 / 2.0;
+    (x > window.x as f64).then_some((x, y))
+}
+
+fn rect(frame: [i64; 4]) -> Rect {
+    Rect::new(frame[0], frame[1], frame[2], frame[3])
+}
+
+fn failed(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::Guest, message)
+}
+
+/// Asks until `condition` holds of what the agent says, or `patience` is over. Returns the last
+/// answer.
+fn wait_for(
+    session: &Session<'_>,
+    patience: Duration,
+    condition: impl Fn(&Trusted) -> bool,
+) -> Result<Trusted> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let state = session.trust(false)?;
+        if condition(&state) || Instant::now() >= deadline {
+            return Ok(state);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+impl Host {
+    /// Has macOS in the guest of `name` let its agent read and work the screen, and says what it
+    /// is doing as it goes. Returns once it does, and at once if it did already.
+    pub fn allow(&self, name: &str, password: &str, say: &mut dyn FnMut(&str)) -> Result<()> {
+        let directory = self.store().find(name)?;
+        if crate::Config::load(&directory)?.os != GuestOs::Macos {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Only a macOS guest asks before its screen is read as a tree. \"{name}\" needs nothing allowed."
+                ),
+            ));
+        }
+        // The password is typed on the machine's keyboard: its keys are those of a US keyboard.
+        if password.is_empty() || password.contains(['\n', '\r']) || crate::keys::text(password).is_err() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "The password has to be typed on the machine's keyboard, which has the keys of a US keyboard. This one has characters that none of them types.",
+            ));
+        }
+        let session = self.session(name)?;
+        let mut state = session.trust(false)?;
+        if state.accessibility && state.screen {
+            return Ok(());
+        }
+        // A guest that had nothing to do has turned its display off, and shows no settings on it.
+        self.press_keys(name, &["shift".to_string()])?;
+        if !state.session {
+            say("Signing in");
+            self.type_text(name, password)?;
+            self.press_keys(name, &["Return".to_string()])?;
+            state = wait_for(&session, Duration::from_secs(90), |state| state.session)?;
+            if !state.session {
+                return Err(failed(
+                    "Nobody is logged in at the guest's screen, and the password didn't sign in. It has to be that of the account the machine was created with.",
+                ));
+            }
+        }
+        for _ in 0..ROUNDS {
+            if state.accessibility && state.screen {
+                break;
+            }
+            let wanted = if state.accessibility {
+                "Screen Recording"
+            } else {
+                "Accessibility"
+            };
+            say(&format!("Allowing {wanted}"));
+            state = session.trust(true)?;
+            if state.accessibility && state.screen {
+                break;
+            }
+            self.turn_on(name, &session, password, state)?;
+            state = wait_for(&session, Duration::from_secs(4), |state| {
+                state.accessibility && state.screen
+            })?;
+        }
+        let state = wait_for(&session, Duration::from_secs(10), |state| {
+            state.accessibility && state.screen
+        })?;
+        // Settings has done its work, and is in the way of whatever comes next.
+        _ = self.press_keys(name, &["cmd+q".to_string()]);
+        if state.accessibility && state.screen {
+            return Ok(());
+        }
+        let missing = match (state.accessibility, state.screen) {
+            (false, false) => "Accessibility and Screen Recording",
+            (false, true) => "Accessibility",
+            _ => "Screen Recording",
+        };
+        Err(failed(format!(
+            "The switch for the agent didn't stay on, so {missing} isn't allowed. In the guest, turn on {LISTED_NAME} under System Settings > Privacy & Security.",
+        )))
+    }
+
+    /// Turns on the switch of the agent in the list that System Settings shows, and gives the
+    /// password where it is asked for.
+    fn turn_on(&self, name: &str, session: &Session<'_>, password: &str, shown: Trusted) -> Result<()> {
+        // The window opens before its list is filled in, and the agent is added to the list a
+        // moment after it asked: the window is asked for again each time, and the list read again.
+        let settled = wait_for(session, Duration::from_secs(20), |state| {
+            state.settings.is_some() || state.sheet
+        })?;
+        let mut state = if settled.settings.is_some() || settled.sheet {
+            settled
+        } else {
+            shown
+        };
+        if !state.sheet {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let place = loop {
+                if let Some(frame) = state.settings {
+                    let window = rect(frame);
+                    let picture = self.screenshot(name)?;
+                    let found = ocr::lines(&picture).and_then(|lines| {
+                        lines
+                            .into_iter()
+                            .find(|line| line.text.to_lowercase().contains(LISTED_NAME))
+                    });
+                    if let Some(line) = found
+                        && let Some(place) = switch_place(line.frame, window)
+                    {
+                        break place;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(failed(format!(
+                        "System Settings in \"{name}\" doesn't show {LISTED_NAME} in its list. If something lies over the window, or the screen is locked, see to that and try again."
+                    )));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                state = session.trust(false)?;
+            };
+            self.click(name, place.0, place.1, Button::Left, 1)?;
+            state = wait_for(session, Duration::from_secs(4), |state| {
+                (state.accessibility && state.screen) || state.sheet
+            })?;
+        }
+        if state.sheet && !(state.accessibility && state.screen) {
+            // The question is there before it listens: what is typed while it still slides into
+            // place is lost, and the rest is no password.
+            std::thread::sleep(Duration::from_millis(1500));
+            self.type_text(name, password)?;
+            self.press_keys(name, &["Return".to_string()])?;
+            let after = wait_for(session, Duration::from_secs(15), |state| !state.sheet)?;
+            if after.sheet {
+                // Still asking: it shook its head.
+                _ = self.press_keys(name, &["Escape".to_string()]);
+                return Err(failed(format!(
+                    "macOS in \"{name}\" didn't take the password. It has to be that of an administrator's account that is logged in at the guest's screen."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_at_the_end_of_the_line() {
+        let window = Rect::new(100, 50, 700, 500);
+        let line = Rect::new(300, 200, 120, 20);
+        assert_eq!(switch_place(line, window), Some((751.0, 210.0)));
+    }
+
+    #[test]
+    fn a_line_outside_its_window_has_no_switch() {
+        let window = Rect::new(100, 50, 700, 500);
+        assert_eq!(switch_place(Rect::new(0, 200, 120, 20), window), None);
+        assert_eq!(switch_place(Rect::new(300, 540, 120, 20), window), None);
+        assert_eq!(
+            switch_place(Rect::new(300, 200, 120, 20), Rect::new(0, 0, 0, 0)),
+            None
+        );
+        // A window too narrow to have its switch inside.
+        assert_eq!(
+            switch_place(Rect::new(10, 10, 20, 20), Rect::new(0, 0, 40, 40)),
+            None
+        );
+    }
+}

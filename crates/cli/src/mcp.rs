@@ -179,7 +179,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "vm_look",
-            "A picture of the machine's screen, as a PNG at its full size. Its pixels are the places that the other tools take.",
+            "A picture of the machine's screen, as a PNG. Its pixels are points, which are the places that the other tools take (a Retina Mac's picture is shrunk to them).",
             json!({}),
             &[],
             true,
@@ -516,7 +516,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
     let failed = |error: host::Error| error.message;
     match action {
         "look" => {
-            let picture = host.screenshot(machine).map_err(failed)?;
+            let picture = host.screenshot(machine).map_err(failed)?.in_points();
             Ok(Done {
                 text: format!("The screen, {}x{}.", picture.width, picture.height),
                 image: Some(picture.png),
@@ -617,7 +617,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if action != "wait" {
                 _ = host.wait_for_screen(machine, SETTLE_FOR_LOOK);
             }
-            let picture = host.screenshot(machine).map_err(failed)?;
+            let picture = host.screenshot(machine).map_err(failed)?.in_points();
             return Ok(Done {
                 text: done.text,
                 image: Some(picture.png),

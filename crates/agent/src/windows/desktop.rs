@@ -16,6 +16,7 @@ pub fn trust(_request: &Trust) -> Result<Vec<u8>, Error> {
     Ok(serde_json::to_vec(&proto::desktop::Trusted {
         accessibility: true,
         screen: true,
+        session: true,
         ..Default::default()
     })
     .expect("plain data"))

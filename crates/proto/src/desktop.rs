@@ -76,6 +76,10 @@ pub struct Trusted {
     /// The size of the main display in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<[i64; 2]>,
+    /// Someone is logged in at the guest's screen, and the agent's helper in their session
+    /// answers: without that the desktop can't be read, whatever has been allowed.
+    #[serde(default)]
+    pub session: bool,
 }
 
 #[cfg(test)]
