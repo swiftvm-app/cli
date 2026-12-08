@@ -245,9 +245,10 @@ impl Host {
     /// Has the Mac of `name` sign `user` in by itself when it starts, so that there is a desktop
     /// to read, in this machine and in every machine made from an image saved from it.
     pub fn sign_in_automatically(&self, name: &str, user: &str, password: &str) -> Result<()> {
+        // The file is made readable by nobody but its owner from the first byte, and what goes
+        // into it comes in on the standard input, not on any list of programs and arguments.
         let script = format!(
-            "echo {} | xxd -r -p > /etc/kcpassword && chmod 600 /etc/kcpassword && chown root:wheel /etc/kcpassword && defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser '{}'",
-            kcpassword(password),
+            "umask 077 && xxd -r -p > /etc/kcpassword && chown root:wheel /etc/kcpassword && defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser '{}'",
             user.replace('\'', "")
         );
         let options = crate::ExecOptions {
@@ -256,8 +257,10 @@ impl Host {
             timeout: Some(Duration::from_secs(30)),
             ..crate::ExecOptions::default()
         };
+        let input: Box<dyn std::io::Read + Send> =
+            Box::new(std::io::Cursor::new(kcpassword(password).into_bytes()));
         let (mut output, mut errors) = (Vec::new(), Vec::new());
-        let ended = self.exec(name, options, None, &mut output, &mut errors)?;
+        let ended = self.exec(name, options, Some(input), &mut output, &mut errors)?;
         if let Some(error) = ended.error {
             return Err(error);
         }
