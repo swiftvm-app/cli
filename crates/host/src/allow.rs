@@ -148,6 +148,8 @@ impl Host {
                 ));
             }
         }
+        // A window of the settings was in front that wasn't known for the question.
+        let mut unrecognised = false;
         for _ in 0..ROUNDS {
             if state.accessibility {
                 break;
@@ -157,7 +159,7 @@ impl Host {
             if state.accessibility {
                 break;
             }
-            self.turn_on(name, &session, password, state)?;
+            unrecognised |= self.turn_on(name, &session, password, state)?;
             state = wait_for(&session, Duration::from_secs(4), |state| state.accessibility)?;
         }
         let state = wait_for(&session, Duration::from_secs(10), |state| state.accessibility)?;
@@ -166,8 +168,13 @@ impl Host {
         if state.accessibility {
             return Ok(());
         }
+        let note = if unrecognised {
+            " A window of System Settings was in front of its list, but what it shows wasn't recognised as a question for the password, so nothing was typed."
+        } else {
+            ""
+        };
         Err(failed(format!(
-            "The switch for the agent didn't stay on, so Accessibility isn't allowed. In the guest, turn on {} under System Settings > Privacy & Security.",
+            "The switch for the agent didn't stay on, so Accessibility isn't allowed. In the guest, turn on {} under System Settings > Privacy & Security.{note}",
             listed_name()
         )))
     }
@@ -187,13 +194,13 @@ impl Host {
         Ok(ocr::lines(&picture).is_some_and(|lines| {
             lines
                 .iter()
-                .any(|line| line.text.to_lowercase().contains("password") && inside(line.frame, window))
+                .any(|line| line.text.to_lowercase().contains("passw") && inside(line.frame, window))
         }))
     }
 
     /// Turns on the switch of the agent in the list that System Settings shows, and gives the
     /// password where it is asked for.
-    fn turn_on(&self, name: &str, session: &Session<'_>, password: &str, shown: Trusted) -> Result<()> {
+    fn turn_on(&self, name: &str, session: &Session<'_>, password: &str, shown: Trusted) -> Result<bool> {
         // The window opens before its list is filled in, and the agent is added to the list a
         // moment after it asked: the window is asked for again each time, and the list read again.
         let settled = wait_for(session, Duration::from_secs(20), |state| {
@@ -238,6 +245,7 @@ impl Host {
                 state.accessibility || state.sheet || state.question.is_some()
             })?;
         }
+        let mut unrecognised = false;
         if !state.accessibility && self.asks(name, &state)? {
             // The question is there before it listens: what is typed while it still slides into
             // place is lost, and the rest goes to the settings' sidebar instead.
@@ -247,7 +255,7 @@ impl Host {
             let now = wait_for(session, Duration::from_secs(5), |_| true)?;
             if !self.asks(name, &now)? {
                 if now.accessibility {
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(failed(format!(
                     "The question for the password in \"{name}\" isn't in front of the screen any more, so nothing was typed. See to what lies over it and try again."
@@ -265,8 +273,10 @@ impl Host {
                     "macOS in \"{name}\" didn't take the password. It has to be that of an administrator's account that is logged in at the guest's screen."
                 )));
             }
+        } else if !state.accessibility && state.question.is_some() && !state.sheet {
+            unrecognised = true;
         }
-        Ok(())
+        Ok(unrecognised)
     }
 }
 
