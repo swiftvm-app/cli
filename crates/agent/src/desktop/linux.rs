@@ -130,7 +130,6 @@ pub fn elements(request: &Elements) -> Result<Tree, Error> {
 
 pub fn act(request: &Act) -> Result<(), Error> {
     let kind = match request.action {
-        Do::Press => "press",
         Do::Focus => "focus",
         Do::Set => "set",
     };
@@ -141,7 +140,6 @@ pub fn act(request: &Act) -> Result<(), Error> {
 pub fn trust(_request: &Trust) -> Result<Vec<u8>, Error> {
     Ok(serde_json::to_vec(&proto::desktop::Trusted {
         accessibility: true,
-        screen: true,
         session: true,
         ..Default::default()
     })

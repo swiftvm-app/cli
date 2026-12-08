@@ -192,7 +192,6 @@ pub fn act(request: &Act) -> Result<(), Error> {
     let mut environment = BTreeMap::new();
     environment.insert("SVM_KEY".to_string(), request.key.clone());
     let action = match request.action {
-        Do::Press => "press",
         Do::Focus => "focus",
         Do::Set => "set",
     };
@@ -215,7 +214,6 @@ pub fn act(request: &Act) -> Result<(), Error> {
 pub fn trust(_request: &Trust) -> Result<Vec<u8>, Error> {
     Ok(serde_json::to_vec(&proto::desktop::Trusted {
         accessibility: true,
-        screen: true,
         session: true,
         ..Default::default()
     })

@@ -290,7 +290,6 @@ pub fn elements(request: &Elements) -> Result<Tree, Error> {
     Ok(Tree {
         applications: parts,
         truncated: reader.truncated,
-        screen: Some(ax::display()),
         notes: reader.notes,
     })
 }
@@ -555,7 +554,6 @@ pub fn act(request: &Act) -> Result<(), Error> {
     require_access()?;
     let found = find(&request.key)?;
     match request.action {
-        Do::Press => press(&found),
         Do::Focus => focus(&found),
         Do::Set => {
             let text = request
@@ -565,44 +563,6 @@ pub fn act(request: &Act) -> Result<(), Error> {
             set(&found, text)
         }
     }
-}
-
-fn press(found: &Found) -> Result<(), Error> {
-    let names = found.element.actions();
-    let chosen = names
-        .iter()
-        .find(|name| *name == "AXPress")
-        .or_else(|| names.iter().find(|name| *name == "AXPick"))
-        .or_else(|| (names.len() == 1).then(|| &names[0]));
-    if let Some(chosen) = chosen {
-        return found.element.perform(chosen).map_err(|failure| {
-            found.failed(&format!(
-                "didn't take the press (error {}). If it opens a window that waits for an answer, it may have worked.",
-                failure.0
-            ))
-        });
-    }
-    // What has no action of a press but is chosen from a list, such as a row or a tab.
-    if found.element.is_settable("AXSelected") && found.element.set("AXSelected", &Object::truth()).is_ok() {
-        return Ok(());
-    }
-    if found.role == "AXWindow" && found.element.perform("AXRaise").is_ok() {
-        return Ok(());
-    }
-    let has = if names.is_empty() {
-        "It has no actions.".to_string()
-    } else {
-        format!(
-            "Its actions: {}.",
-            names
-                .iter()
-                .take(24)
-                .map(|name| name.strip_prefix("AX").unwrap_or(name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    Err(found.failed(&format!("has nothing to press. {has}")))
 }
 
 fn focus(found: &Found) -> Result<(), Error> {

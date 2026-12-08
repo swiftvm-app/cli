@@ -618,7 +618,6 @@ namespace Svm
             }
             json.Append(']');
             if (reading.Truncated) json.Append(",\"truncated\":true");
-            json.Append(",\"screen\":[").Append(Native.GetSystemMetrics(0)).Append(',').Append(Native.GetSystemMetrics(1)).Append(']');
             if (notes.Count > 0)
             {
                 json.Append(",\"notes\":[");
@@ -694,7 +693,7 @@ namespace Svm
         public static void Act(string key, string action, string text)
         {
             Aware();
-            if (key.StartsWith("a")) throw new InvalidOperationException("An application can't be pressed, set or focused: say which part of it.");
+            if (key.StartsWith("a")) throw new InvalidOperationException("An application can't be set or focused: say which part of it.");
             AutomationElement element = null;
             Exception failure = null;
             if (!Within(10000, delegate()
@@ -710,17 +709,6 @@ namespace Svm
             object pattern;
             switch (action)
             {
-                case "press":
-                    if (element.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) ((InvokePattern)pattern).Invoke();
-                    else if (element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern)) ((TogglePattern)pattern).Toggle();
-                    else if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)) ((SelectionItemPattern)pattern).Select();
-                    else if (element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern))
-                    {
-                        var collapse = (ExpandCollapsePattern)pattern;
-                        if (collapse.Current.ExpandCollapseState == ExpandCollapseState.Expanded) collapse.Collapse(); else collapse.Expand();
-                    }
-                    else throw new InvalidOperationException("It can't be pressed: it takes no press, toggle, selection or expansion.");
-                    break;
                 case "focus":
                     element.SetFocus();
                     break;
@@ -741,7 +729,7 @@ namespace Svm
                     }
                     break;
                 default:
-                    throw new InvalidOperationException("A part can be pressed, focused or set.");
+                    throw new InvalidOperationException("A part can be focused or set.");
             }
         }
     }

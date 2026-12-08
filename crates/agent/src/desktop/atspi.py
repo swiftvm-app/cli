@@ -222,17 +222,7 @@ class Reader:
         node = self.find(request.get("key"))
         what = "The %s %s" % (node.get_role_name(), json.dumps((node.get_name() or "")[:64]))
         kind = request.get("do")
-        if kind == "press":
-            action = node.get_action_iface()
-            names = [action.get_action_name(i) for i in range(action.get_n_actions())] if action else []
-            choice = next((i for i, name in enumerate(names) if name and name.lower() in PRESSES), None)
-            if choice is None and len(names) == 1:
-                choice = 0
-            if choice is None:
-                fail("%s has nothing to press. %s" % (what, ("Its actions: " + ", ".join(names[:24])) if names else "It has no actions."))
-            if not action.do_action(choice):
-                fail("%s didn't take the press." % what)
-        elif kind == "focus":
+        if kind == "focus":
             component = node.get_component_iface()
             if component is None or not component.grab_focus():
                 fail("%s can't be given the keyboard this way. Click on it instead." % what)
@@ -257,7 +247,7 @@ class Reader:
                 if held != text:
                     fail("%s didn't keep the text: it holds %s." % (what, json.dumps(held[:64])))
         else:
-            fail("A part of the screen can be pressed, focused or set, not %s." % json.dumps(str(kind)[:32]))
+            fail("A part of the screen can be focused or set, not %s." % json.dumps(str(kind)[:32]))
 
 
 def main():

@@ -48,7 +48,6 @@ pub fn state() -> Trusted {
     let (settings, sheet) = frames(&ax::windows());
     Trusted {
         accessibility: ax::is_trusted(false),
-        screen: ax::can_capture(),
         settings,
         sheet,
         display: Some(ax::display()),

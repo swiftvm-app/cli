@@ -118,8 +118,6 @@ pub struct Elements {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Do {
-    /// Presses a button, or whatever takes a plain click.
-    Press,
     /// Gives the keyboard to the part.
     Focus,
     /// Replaces what a text field holds.

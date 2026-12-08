@@ -18,10 +18,6 @@ pub struct Tree {
     /// The guest left parts out: it has more than it tells.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// The size of the main display in points, where the guest says. With the picture's size in
-    /// pixels, it tells how many pixels make a point.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screen: Option<[i64; 2]>,
     /// Said to whoever asked: what couldn't be read, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -65,8 +61,6 @@ pub struct Part {
 pub struct Trusted {
     /// Reading the parts of the desktop, and acting on them.
     pub accessibility: bool,
-    /// Reading the pixels of other applications' windows.
-    pub screen: bool,
     /// The window of System Settings, if it is open: its left, top, width and height in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<[i64; 4]>,
@@ -95,12 +89,11 @@ mod tests {
     fn a_tree_is_what_the_guests_say() {
         let said = r#"{"applications":[{"id":"1","role":"AXApplication","name":"TextEdit","states":["active"],
             "children":[{"id":"1.1","identifier":"save","role":"AXButton","name":"Save","bounds":[640,400,80,24]}]}],
-            "screen":[1280,800],"future":true}"#;
+            "future":true}"#;
         let tree: Tree = serde_json::from_str(said).unwrap();
         let button = &tree.applications[0].children[0];
         assert_eq!(button.identifier.as_deref(), Some("save"));
         assert_eq!(button.bounds, Some([640, 400, 80, 24]));
-        assert_eq!(tree.screen, Some([1280, 800]));
         assert!(!tree.truncated);
         let again = serde_json::to_string(&tree).unwrap();
         assert!(!again.contains("description") && !again.contains("truncated"));

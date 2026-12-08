@@ -120,7 +120,6 @@ pub fn trust(request: &Trust) -> Result<Vec<u8>, Error> {
         // without being asked is still so, and the grant itself is not given.
         Err(_) => Trusted {
             accessibility: false,
-            screen: false,
             session: false,
             logged_in: crate::account::find(&request.user)
                 .is_some_and(|account| bridge::logged_in(account.uid)),

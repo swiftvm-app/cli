@@ -81,12 +81,3 @@ pub fn probe_session() -> std::process::ExitCode {
 pub fn install_session(user: &str) -> std::process::ExitCode {
     system::install_session(user)
 }
-
-/// Said by a system that has no way to read its desktop.
-#[allow(dead_code)]
-pub(crate) fn unsupported(what: &str) -> Error {
-    Error::new(
-        ErrorCode::Unsupported,
-        format!("{what} isn't there yet in this guest's agent."),
-    )
-}
