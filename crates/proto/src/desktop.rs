@@ -80,6 +80,11 @@ pub struct Trusted {
     /// answers: without that the desktop can't be read, whatever has been allowed.
     #[serde(default)]
     pub session: bool,
+    /// Someone is logged in at the guest's screen, whether or not the helper answers. Where it
+    /// is false and `session` is too, the screen shows the login window. An agent that says
+    /// nothing of it is taken to have `session` for its answer.
+    #[serde(default)]
+    pub logged_in: bool,
 }
 
 #[cfg(test)]

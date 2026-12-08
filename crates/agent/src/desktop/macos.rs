@@ -115,12 +115,15 @@ pub fn trust(request: &Trust) -> Result<Vec<u8>, Error> {
         Ok(Reply::Trusted(trusted)) => trusted,
         Ok(Reply::Failed(error)) => return Err(error),
         Ok(_) => return Err(odd()),
-        // Nobody is there to ask. What the system says of its windows without being asked is
-        // still so, and the grant itself is not given: it is the session half that is listed.
+        // The helper isn't there to ask: because nobody is logged in, which is the login window
+        // on the screen, or because it hasn't answered yet. What the system says of its windows
+        // without being asked is still so, and the grant itself is not given.
         Err(_) => Trusted {
             accessibility: false,
             screen: false,
             session: false,
+            logged_in: crate::account::find(&request.user)
+                .is_some_and(|account| bridge::logged_in(account.uid)),
             ..trust::state()
         },
     };

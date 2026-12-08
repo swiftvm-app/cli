@@ -102,14 +102,27 @@ impl Host {
         }
         // A guest that had nothing to do has turned its display off, and shows no settings on it.
         self.press_keys(name, &["shift".to_string()])?;
-        if !state.session {
+        // An agent from before it said who is logged in answers for the one it can ask.
+        let nobody = |state: &Trusted| !state.logged_in && !state.session;
+        if nobody(&state) {
+            // The login window is what is on the screen, and where the password goes.
             say("Signing in");
             self.type_text(name, password)?;
             self.press_keys(name, &["Return".to_string()])?;
+            state = wait_for(&session, Duration::from_secs(90), |state| !nobody(state))?;
+            if nobody(&state) {
+                return Err(failed(
+                    "Nobody is logged in at the guest's screen, and the password didn't sign in. It has to be that of the account the machine was created with.",
+                ));
+            }
+        }
+        if !state.session {
+            // Someone is logged in, and what the agent runs there hasn't answered yet. Nothing
+            // is typed: what has the keyboard is not known to be a question for a password.
             state = wait_for(&session, Duration::from_secs(90), |state| state.session)?;
             if !state.session {
                 return Err(failed(
-                    "Nobody is logged in at the guest's screen, and the password didn't sign in. It has to be that of the account the machine was created with.",
+                    "Someone is logged in at the guest's screen, but the agent's helper in their session doesn't answer, so nothing was allowed. Log out at the guest's screen, or restart the machine, and try again.",
                 ));
             }
         }
@@ -188,6 +201,17 @@ impl Host {
             // The question is there before it listens: what is typed while it still slides into
             // place is lost, and the rest goes to the settings' sidebar instead.
             std::thread::sleep(Duration::from_secs(3));
+            // The password goes to the question and to nothing else: it is asked again that
+            // the question is what is in front, which is the agent's to say.
+            let now = wait_for(session, Duration::from_secs(5), |_| true)?;
+            if !now.sheet {
+                if now.accessibility {
+                    return Ok(());
+                }
+                return Err(failed(format!(
+                    "The question for the password in \"{name}\" isn't in front of the screen any more, so nothing was typed. See to what lies over it and try again."
+                )));
+            }
             self.type_text(name, password)?;
             self.press_keys(name, &["Return".to_string()])?;
             let after = wait_for(session, Duration::from_secs(15), |state| !state.sheet)?;

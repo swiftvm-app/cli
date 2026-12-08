@@ -87,7 +87,7 @@ fn launchctl(arguments: &[&str]) -> bool {
 }
 
 /// Whether the account has a session at the screen.
-fn logged_in(uid: u32) -> bool {
+pub(super) fn logged_in(uid: u32) -> bool {
     launchctl(&["print", &format!("gui/{uid}")])
 }
 

@@ -53,6 +53,7 @@ pub fn state() -> Trusted {
         sheet,
         display: Some(ax::display()),
         session: true,
+        logged_in: true,
     }
 }
 
@@ -143,9 +144,10 @@ fn points(window: &Window) -> [i64; 4] {
     .map(|number| number.round() as i64)
 }
 
-/// The settings' window, and whether something asks for a password in front of it: of the
-/// windows on the screen from the front to the back. What the settings put in front of their
-/// window, when they ask, is smaller than it and comes before it.
+/// The settings' window, and whether what is in front of everything on the screen is a question
+/// that wants a password: of the windows from the front to the back. What the settings put in
+/// front of their window, when they ask, is smaller than it and comes before it. A question
+/// that something else is in front of isn't the one to type a password to.
 fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool) {
     let own: Vec<&Window> = windows
         .iter()
@@ -153,10 +155,16 @@ fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool) {
         .collect();
     let area = |window: &Window| window.bounds.size.width * window.bounds.size.height;
     let main = own.iter().copied().max_by(|a, b| area(a).total_cmp(&area(b)));
-    let sheet = main.is_some_and(|main| own.first().is_some_and(|front| front.bounds != main.bounds))
-        || windows
-            .iter()
-            .any(|window| PASSWORD.contains(&window.owner.as_str()));
+    // What is in front: an ordinary window, or what asks for a password, which has a layer of
+    // its own. The menu bar, the Dock and the like are neither.
+    let front = windows
+        .iter()
+        .find(|window| window.layer == 0 || PASSWORD.contains(&window.owner.as_str()));
+    let sheet = front.is_some_and(|front| {
+        PASSWORD.contains(&front.owner.as_str())
+            || (SETTINGS.contains(&front.owner.as_str())
+                && main.is_some_and(|main| front.bounds != main.bounds))
+    });
     (main.map(points), sheet)
 }
 
@@ -203,6 +211,21 @@ mod tests {
         let (_, sheet) = frames(&[
             window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
             window("System Settings", 0, [200.0, 100.0, 700.0, 500.0]),
+        ]);
+        assert!(sheet);
+    }
+
+    #[test]
+    fn a_question_with_another_window_in_front_is_not_one_to_answer() {
+        let (_, sheet) = frames(&[
+            window("TextEdit", 0, [0.0, 0.0, 600.0, 400.0]),
+            window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
+        ]);
+        assert!(!sheet);
+        // The menu bar and the Dock are in front of everything and are no window to type to.
+        let (_, sheet) = frames(&[
+            window("Window Server", 25, [0.0, 0.0, 1024.0, 30.0]),
+            window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
         ]);
         assert!(sheet);
     }
