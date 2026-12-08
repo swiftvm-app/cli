@@ -676,10 +676,7 @@ impl<'a> Run<'a> {
             }
             Step::Look { .. } | Step::Click { .. } | Step::Move { .. } | Step::Drag { .. } => (
                 Duration::from_secs(2),
-                format!(
-                    "Reading {}'s desktop, which takes longer the first time after an update",
-                    self.machine
-                ),
+                format!("Reading {}'s desktop", self.machine),
             ),
             Step::Scroll { .. } | Step::Focus { .. } | Step::Set { .. } => (
                 Duration::from_secs(2),
