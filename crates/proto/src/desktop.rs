@@ -58,13 +58,24 @@ pub struct Part {
 }
 
 /// What [`Job::Trust`](crate::agent::Job::Trust) answers: whether the agent may do what the
-/// desktop commands need of it. Only a Mac asks for that.
+/// desktop commands need of it, which only a Mac asks for. While nobody has allowed it, it
+/// can't read the parts of the desktop, so what the host needs to turn the switch on itself is
+/// told here, from what a Mac says of its windows without asking.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trusted {
     /// Reading the parts of the desktop, and acting on them.
     pub accessibility: bool,
     /// Reading the pixels of other applications' windows.
     pub screen: bool,
+    /// The window of System Settings, if it is open: its left, top, width and height in points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<[i64; 4]>,
+    /// A question that wants the account's password is on the screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sheet: bool,
+    /// The size of the main display in points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<[i64; 2]>,
 }
 
 #[cfg(test)]
