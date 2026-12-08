@@ -2,6 +2,7 @@
 
 use std::io::{self, IsTerminal};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use host::{MachineState, NAME};
 use textwrap::{Options, WordSplitter, core::display_width};
@@ -181,4 +182,45 @@ pub fn success(json: bool, message: String) {
 pub fn error(message: &str) {
     let label = Ui::stderr().paint(Tone::Error, &format!("{NAME}:"));
     eprintln!("{label} {}", plain(message));
+}
+
+/// What a slow step says on the error output once it has taken `after`, until it is dropped:
+/// "Reading the desktop...". Nothing for `--json`, whose standard output is the only thing a
+/// program reads, and nothing when the step is quick. The line is its own: a result isn't cut.
+pub struct Slow {
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Slow {
+    pub fn after(json: bool, after: Duration, message: String) -> Option<Self> {
+        if json {
+            return None;
+        }
+        let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let waiting = done.clone();
+        let thread = std::thread::spawn(move || {
+            let (finished, signal) = &*waiting;
+            let (finished, _) = signal
+                .wait_timeout_while(finished.lock().unwrap(), after, |finished| !*finished)
+                .unwrap();
+            if !*finished {
+                eprintln!("{message}...");
+            }
+        });
+        Some(Self {
+            done,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        *self.done.0.lock().unwrap() = true;
+        self.done.1.notify_all();
+        if let Some(thread) = self.thread.take() {
+            _ = thread.join();
+        }
+    }
 }

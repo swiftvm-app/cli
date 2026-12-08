@@ -651,7 +651,36 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// What a step says on the error output while it takes long: a wait at once, as it is for a
+    /// time; the others once they have taken more than a moment, as the first read of a desktop
+    /// does after the guest's agent was updated, or the reader on Windows was made.
+    fn slow(&self, step: &Step) -> Option<crate::ui::Slow> {
+        let (after, what) = match step {
+            Step::Until { wait, timeout } => {
+                let seconds = timeout.unwrap_or_else(|| wait.default_timeout()).as_secs();
+                (
+                    Duration::from_millis(500),
+                    format!("Waiting up to {seconds} s for {}", wait.describe()),
+                )
+            }
+            Step::Look { .. } | Step::Click { .. } | Step::Move { .. } | Step::Drag { .. } => (
+                Duration::from_secs(2),
+                format!(
+                    "Reading {}'s desktop, which takes longer the first time after an update",
+                    self.machine
+                ),
+            ),
+            Step::Scroll { .. } | Step::Focus { .. } | Step::Set { .. } => (
+                Duration::from_secs(2),
+                format!("Working {}'s desktop", self.machine),
+            ),
+            Step::Plain { .. } => return None,
+        };
+        crate::ui::Slow::after(self.json, after, what)
+    }
+
     fn step(&mut self, step: &Step) -> Result<Value> {
+        let _slow = self.slow(step);
         match step {
             Step::Look { options, image } => {
                 let Looked {
