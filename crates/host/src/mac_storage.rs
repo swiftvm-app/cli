@@ -48,6 +48,8 @@ impl MacRequirements {
         fs::write(&path, serde_json::to_vec(&self).expect("plain data")).at("write", &path)
     }
 
+    /// The restore installer's own check, after the download. Only the Mac engine has one.
+    #[cfg(target_os = "macos")]
     pub fn check(self, cpus: u32, memory: u64) -> Result<()> {
         if cpus < self.cpus || memory < self.memory {
             return Err(Error::new(
