@@ -9,6 +9,8 @@
 //! agent pack <path>     write what is at <path> to the standard output, for `cp`
 //! agent unpack <path>   put what the standard input holds at <path>, for `cp`
 //! agent identity        renew the machine ID of a machine made from an image, early in its start
+//! agent session         macOS: do the desktop's jobs, in the session of whoever is logged in
+//! agent session-install <user>   macOS: have launchd start that for the user's logins
 //! ```
 
 #[cfg(unix)]
@@ -72,6 +74,14 @@ fn main() -> ExitCode {
         (None, _) => windows::serve(Arc::new(Agent::new())),
         #[cfg(unix)]
         (Some("listen"), Some(path)) if arguments.len() == 2 => listen(path),
+        #[cfg(target_os = "macos")]
+        (Some("session"), None) => desktop::session(),
+        #[cfg(target_os = "macos")]
+        (Some("session-probe"), None) => desktop::probe_session(),
+        #[cfg(target_os = "macos")]
+        (Some("session-install"), Some(user)) if arguments.len() == 2 => {
+            desktop::install_session(&user.to_string_lossy())
+        }
         (Some("pack"), Some(path)) if arguments.len() == 2 => {
             let mut output = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
             finish(
@@ -102,7 +112,9 @@ fn main() -> ExitCode {
             finish(proto::copy::unpack(std::io::stdin().lock(), path, None), path)
         }
         _ => {
-            eprintln!("usage: agent [listen <socket> | pack <path> | unpack <path> | identity]");
+            eprintln!(
+                "usage: agent [listen <socket> | pack <path> | unpack <path> | identity | session | session-install <user>]"
+            );
             ExitCode::from(2)
         }
     }

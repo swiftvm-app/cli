@@ -64,6 +64,24 @@ fn elements(request: &Elements) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// `agent session`, which runs in the session of whoever is logged in on a Mac.
+#[cfg(target_os = "macos")]
+pub fn session() -> std::process::ExitCode {
+    system::run_session()
+}
+
+/// `agent session-probe`, which says whether macOS lets a new process read the screen.
+#[cfg(target_os = "macos")]
+pub fn probe_session() -> std::process::ExitCode {
+    system::probe_session()
+}
+
+/// `agent session-install <user>`, which sets that up.
+#[cfg(target_os = "macos")]
+pub fn install_session(user: &str) -> std::process::ExitCode {
+    system::install_session(user)
+}
+
 /// Said by a system that has no way to read its desktop.
 #[allow(dead_code)]
 pub(crate) fn unsupported(what: &str) -> Error {

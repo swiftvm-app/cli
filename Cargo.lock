@@ -14,6 +14,7 @@ version = "0.6.0"
 dependencies = [
  "libc",
  "proto",
+ "serde",
  "serde_json",
  "windows-sys 0.59.0",
 ]

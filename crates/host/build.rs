@@ -45,7 +45,55 @@ fn main() {
             built,
             false,
         );
+        sign_macos_agent(&root, &out.join("agent-macos"));
     }
+}
+
+/// Signs the Mac guest's agent, which macOS has the guest's user allow to read the screen and
+/// work it, under an identifier of its own: what the allowance is kept for is the program's
+/// signature, and where the program is.
+///
+/// A release signs with the certificate that `SIGN_IDENTITY` names, the same for every build,
+/// so the allowance stays when a newer build replaces the agent, as it does in every guest
+/// that updates. Without it the signature is ad hoc, which is made of the program's own hash:
+/// each local build's agent is another program to macOS, and a guest has to allow it again.
+/// The certificate is never used unless `SIGN_IDENTITY` is set.
+fn sign_macos_agent(root: &Path, program: &Path) {
+    println!("cargo::rerun-if-env-changed=SIGN_IDENTITY");
+    let identity = std::env::var("SIGN_IDENTITY")
+        .ok()
+        .filter(|identity| !identity.is_empty());
+    let mut command = Command::new("codesign");
+    command
+        .args(["--force", "--options", "runtime", "--identifier"])
+        .arg(format!("app.swiftvm.{}-agent", product_name(root)))
+        .arg("--sign")
+        .arg(identity.as_deref().unwrap_or("-"));
+    // An ad hoc signature can't carry Apple's timestamp.
+    if identity.is_some() {
+        command.arg("--timestamp");
+    }
+    command.arg(program);
+    let status = command.status().expect("codesign can be started");
+    assert!(status.success(), "Couldn't sign the Mac guest's agent");
+}
+
+/// `name` under `[workspace.metadata]` in the workspace's `Cargo.toml`.
+fn product_name(root: &Path) -> String {
+    let text =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("the workspace's Cargo.toml can be read");
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[workspace.metadata]"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            return value.trim().trim_matches('"').to_string();
+        }
+    }
+    panic!("the workspace's Cargo.toml has no `name` under [workspace.metadata]");
 }
 
 /// The Windows agent for this processor, or an empty file if it can't be built here.
