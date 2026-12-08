@@ -320,7 +320,7 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ("--user <name>", "Guest account. Defaults to your host username."),
             (
                 "--password <password>",
-                "Set the guest account password. For a fresh Mac, enables unattended setup on macOS 27 or later. Omit it to use Setup Assistant.",
+                "Set the guest account password. For a fresh Mac, enables unattended setup on macOS 27 or later, which ends with the guest tools allowed to read and work its screen (see allow), so that wait returns once that is done. Omit it to use Setup Assistant.",
             ),
             (
                 "--script <script>",

@@ -895,6 +895,43 @@ fn finish_windows_install(service: &Service) {
     }
 }
 
+/// Lets the agent read and work the guest's screen, as the person who made the machine would
+/// in System Settings. It is tried a few times, and then left: a machine whose screen can't be
+/// read is still a machine, and `allow` does it later.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn allow_screen(service: &Service, password: &str) {
+    const ATTEMPTS: usize = 3;
+    let Ok(config) = Config::load(&service.directory) else {
+        return;
+    };
+    let Ok(host) = crate::Host::open() else { return };
+    for attempt in 1..=ATTEMPTS {
+        if service.shared.state() != State::Running {
+            return;
+        }
+        match host.allow(&config.name, password, &mut |step| log(&format!("{step}."))) {
+            Ok(()) => {
+                log("The guest tools may read and work the screen.");
+                return;
+            }
+            Err(error) => {
+                log(&format!(
+                    "Couldn't allow the guest tools to read the screen (attempt {attempt} of {ATTEMPTS}): {}",
+                    error.message
+                ));
+                if service.shared.wait_until_stopped(Duration::from_secs(10)) {
+                    return;
+                }
+            }
+        }
+    }
+    log(&format!(
+        "The screen of this machine can't be read as parts until it is allowed: run {} allow {} --password <password>.",
+        proto::NAME,
+        config.name
+    ));
+}
+
 /// A first boot may spend several minutes in Setup Assistant before SSH accepts connections.
 /// Keep the credentials for retry on the next start if setup is interrupted.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -907,6 +944,10 @@ fn install_mac_tools(service: &Service, user: &str, password: &str, link: &mut c
     loop {
         if service.shared.state() == State::Running {
             if guest::info(&service.directory).is_ok() {
+                // The agent can read the screen of a guest only once the guest's user has allowed
+                // it. The setup isn't done before that: a machine saved as an image with the grant
+                // missing would make every machine of it ask again.
+                allow_screen(service, password);
                 match std::fs::remove_file(&path) {
                     Ok(()) => return,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
