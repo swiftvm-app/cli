@@ -767,7 +767,15 @@ impl Inner {
     fn frame(&self, desk: &mut Desk) -> Result<Frame> {
         let mut qmp = Qmp::connect(&self.qmp)?;
         _ = std::fs::remove_file(&self.screen);
-        qmp.execute("screendump", json!({ "filename": utf8(&self.screen)? }))?;
+        qmp.execute("screendump", json!({ "filename": utf8(&self.screen)? }))
+            .map_err(|error| {
+                if error.message.contains("has not been found") {
+                    return failed(
+                        "This machine runs a QEMU that can't dump its screen: it was built without pixman, as QEMU 11.1.4-1 was. Stop the machine and start it again to take the QEMU that this build downloads, or point SVM_QEMU at a build with pixman.",
+                    );
+                }
+                error
+            })?;
         let bytes = std::fs::read(&self.screen).at("read", &self.screen);
         _ = std::fs::remove_file(&self.screen);
         let (width, height, rgb) = parse_ppm(&bytes?)?;
