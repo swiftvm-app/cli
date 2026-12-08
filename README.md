@@ -138,7 +138,9 @@ Places are in points, from the top left of the screen: pixels on Linux and Windo
 
 `--then` strings steps together in one process, for the same machine: `svm click dev 12 --then type hello --then key Return --then look --changes`. A command ends with 0 when it is done, 1 when a step failed, 124 when `until` ran out of time, and 125 when the machine couldn't be asked.
 
-A Mac only lets a program read its screen once someone at it allows that in System Settings. `svm create macos --password ...` does it when the machine is set up, and the grant stays in the saved image, so machines made from it need nothing. For another Mac: `svm allow dev --password <password>`. The grant is attached to the guest tools' signature, so tools replaced by an ad hoc build need it again.
+A Mac only lets a program read its screen once someone at it allows that in System Settings. `svm create macos --password ...` does it when the machine is set up, and the grant stays in the saved image, so machines made from it need nothing. For another Mac: `svm allow dev --password <password>`. The grant is attached to the guest tools' code identity, `app.swiftvm.<name>-agent`, and an ad hoc build carries a requirement that names that identity, so the grant survives local rebuilds of `svm`. Only a build with another name, or a Developer ID (`SIGN_IDENTITY`) one that differs from the one that was allowed, needs `svm allow` again. Screen Recording is not part of it: macOS doesn't let a program ask for it, and the screen is read from the host.
+
+A Windows machine's screen is read and worked from the host through QEMU's `screendump`, which a QEMU built without pixman lacks. `scripts/build-qemu.sh` builds it with pixman; a release tagged from that build is what machines download. A new Windows machine signs its account in by itself (AutoLogon), and the tree is read by a small program that the agent compiles once, in the guest, and runs in the account's session.
 
 ## Release
 
