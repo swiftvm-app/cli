@@ -532,12 +532,17 @@ namespace Svm
             // What a dialog belongs to tells the dialog a second time, among all it has itself.
             var owner = foreground == IntPtr.Zero ? IntPtr.Zero : Native.GetWindow(foreground, 4);
             var windows = new List<Top>();
-            foreach (var window in Windows(foreground))
+            // With nothing of an application in front, as on a bare desktop, the front is everything there is.
+            for (int pass = 0; pass < 2 && windows.Count == 0; pass++)
             {
-                if (window.Handle != IntPtr.Zero && window.Handle == owner) continue;
-                if (frontOnly && (foregroundProcess == 0 || window.Process != foregroundProcess)) continue;
-                if (only != null && window.Application.IndexOf(only, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                if (window.Handle != IntPtr.Zero && window.Handle == foreground) windows.Insert(0, window); else windows.Add(window);
+                foreach (var window in Windows(foreground))
+                {
+                    if (window.Handle != IntPtr.Zero && window.Handle == owner) continue;
+                    if (frontOnly && pass == 0 && (foregroundProcess == 0 || window.Process != foregroundProcess)) continue;
+                    if (only != null && window.Application.IndexOf(only, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (window.Handle != IntPtr.Zero && window.Handle == foreground) windows.Insert(0, window); else windows.Add(window);
+                }
+                if (!frontOnly) break;
             }
 
             // The desktop's own is behind the rest.
