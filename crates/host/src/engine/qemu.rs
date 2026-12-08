@@ -42,8 +42,10 @@ const AGENT_WRITE_LIMIT: Duration = Duration::from_secs(5);
 const AGENT_BUFFER: libc::c_int = 256 * 1024;
 /// How long to wait before connecting to the agent's port again, after that failed.
 const AGENT_RETRY: Duration = Duration::from_secs(1);
-/// How long keys are pressed for the installation disc's boot loader, from the start.
-const KEYS_FOR: Duration = Duration::from_secs(40);
+/// How long keys are pressed for the installation disc's boot loader, from the start, at most:
+/// they stop when Setup's screen shows, which a loaded computer takes longer to get to than a
+/// minute, after which the boot loader has given up on a key and left for the UEFI shell.
+const KEYS_FOR: Duration = Duration::from_secs(150);
 const KEY_INTERVAL: Duration = Duration::from_millis(400);
 /// What is kept of what QEMU says on its standard error, to say why it failed.
 const ERROR_TAIL: usize = 4096;
@@ -921,9 +923,12 @@ mod desk_tests {
 
 /// Presses the space bar now and then for a while, for the boot loader of Microsoft's disc, which
 /// otherwise waits for a key and then boots something else. Windows' setup, which takes over
-/// soon after, has nothing that a space does anything to.
+/// soon after, has nothing that a space does anything to but its Cancel button, which a space
+/// presses and which asks whether to quit: so the keys stop as soon as the screen shows Setup's
+/// blue, whenever that is, rather than when a fixed time is up.
 fn press_keys(inner: &Inner) {
     let deadline = Instant::now() + KEYS_FOR;
+    let mut pressed = 0u32;
     while Instant::now() < deadline && !inner.state.lock().unwrap().ended {
         // A connection for each key: QMP serves one at a time, and a stop shouldn't wait.
         if let Ok(mut qmp) = Qmp::connect(&inner.qmp) {
@@ -932,14 +937,52 @@ fn press_keys(inner: &Inner) {
                 json!({ "keys": [{ "type": "qcode", "data": "spc" }] }),
             );
         }
+        pressed += 1;
+        // A look at the screen now and then: a QEMU that can't dump it leaves the time to stop it.
+        if pressed.is_multiple_of(4)
+            && inner
+                .frame(&mut Desk::default())
+                .is_ok_and(|frame| is_setup_screen(&frame.rgb))
+        {
+            return;
+        }
         std::thread::sleep(KEY_INTERVAL);
     }
+}
+
+/// Whether a picture is mostly the blue that Windows' Setup draws on, which the boot loader
+/// before it never does.
+fn is_setup_screen(rgb: &[u8]) -> bool {
+    let pixels = rgb.len() / 3;
+    if pixels == 0 {
+        return false;
+    }
+    let blue = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .step_by(7)
+        .filter(|pixel| pixel[0] < 40 && (60..130).contains(&pixel[1]) && pixel[2] > 110)
+        .count();
+    blue * 7 * 2 > pixels
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::ConsoleEnd;
+
+    #[test]
+    fn setup_is_the_screen_that_is_mostly_blue() {
+        let picture = |pixel: [u8; 3], count: usize| pixel.repeat(count);
+        // The blue of Windows' Setup, and the black of a boot loader's prompt.
+        assert!(is_setup_screen(&picture([0, 90, 158], 4000)));
+        assert!(!is_setup_screen(&picture([0, 0, 0], 4000)));
+        let mut mixed = picture([0, 0, 0], 3000);
+        mixed.extend(picture([0, 90, 158], 1000));
+        assert!(!is_setup_screen(&mixed));
+        assert!(!is_setup_screen(&[]));
+    }
     use crate::store::{GuestOs, Install};
 
     fn spec(install: bool) -> Spec {
