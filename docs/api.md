@@ -34,13 +34,14 @@ svm <command> [arguments] --json
 | `download` | An image or the engine couldn't be downloaded |
 | `checksum` | A download isn't what its publisher says it should be |
 | `image` | An image is damaged, or in a format that isn't read |
-| `unsupported` | This computer or this build can't do it |
+| `unsupported` | This computer, this build or this guest can't do it: `--nested` and `--script` for a Mac or a Windows guest, `--nested` on a computer that can't nest, an unattended Mac setup (`--password`) on a host older than macOS 27 |
 | `engine` | The virtualization engine refused or failed |
 | `protocol` | The other side of a connection said something that wasn't understood |
 | `io` | A file or a socket failed |
 | `guest` | The guest's agent doesn't answer, or nothing in the guest listens on the port |
 | `timed-out` | It took longer than it was given |
-| `in-use` | An image that machines are built on |
+| `in-use` | An image that machines or other images are built on |
+| `limit` | A limit of this computer that frees up when something stops. A third Mac `start`ed while two run: try again once one has stopped. Exit status 1 |
 
 Treat a code you don't know as a failure. Newer versions may add codes.
 
@@ -58,7 +59,7 @@ Treat a code you don't know as a failure. Newer versions may add codes.
 | `downloading-engine` | `received`, `total` | The engine and its firmware, the first time: cloud-hypervisor on Linux, and QEMU for Windows guests on either system |
 | `installing` | `fraction` (0 to 1) | Apple’s restore installer is writing a macOS machine |
 | `writing-disk` | `fraction` (0 to 1) | The image is being made into a layer, once per image |
-| `compressing` | `fraction` | A machine's disk is being compressed into an image |
+| `compressing` | `fraction` | A machine's disk is being compressed into an image. Not for `image save --on-top`, which compresses nothing |
 | `importing` | `fraction` | An exported image is being read |
 
 `wait` writes a line whenever the guest's state changes:
@@ -124,6 +125,15 @@ Files the guest writes there belong to this computer's user, whichever account i
 
 Windows sees changes made on this computer when it next looks, which may take a few seconds, and doesn't follow links that point out of the folder. Files over 4 GB can't be copied through the drive.
 
+#### Programs in a read-only share
+
+A program runs from a read-only share on all three systems, and a write to it fails, whichever account tries it: `Operation not permitted`, or `Permission denied` for opening a file to write. That holds for creating, appending, deleting, renaming, `chmod`, `touch`, setting attributes and links. Checked on each system with a real guest.
+
+- Linux: nothing is `noexec`. A script or a static binary starts at `/mnt/shared/<name>/<file>`.
+- Windows: a program starts from `Z:\<name>`, also with ShellExecute (`Start-Process`, `start`), which asks a question for a program from the Internet zone that no one can answer. The agent maps the drive by a host name, `svm-host`, which it writes in the guest's hosts file, because Windows puts a path with an address in the Internet zone and one with a name in the Local intranet. Files in a read-only share have the read-only attribute, so that Windows' client refuses a change itself. A move out of the folder (`move`, `Move-Item` to another drive) copies the file and says that it moved, though the file stays. A file isn't marked with the Mark of the Web, so SmartScreen doesn't look at it. A 200 MB program: 9.4 s the first time (bringing it over takes about 5 s, Defender's scan the rest), 4.5 s after that, which is what a local copy of it takes too.
+- A file copied out of a read-only share keeps the read-only attribute in Windows, which `attrib -r <file>` clears.
+- macOS: a signed program starts, as does a script. An arm64 program without a signature (not even an ad-hoc one) is killed by the system, as on any Apple silicon Mac. A file with the `com.apple.quarantine` attribute on this computer keeps it in the guest, where Gatekeeper rejects it and kills the program: the guest can't remove the attribute from a read-only folder, and no setting of the guest lets it pass. Remove it here first: `xattr -dr com.apple.quarantine <folder>`. Files that were not downloaded have none.
+
 ### Image
 
 | Field | Meaning |
@@ -134,6 +144,40 @@ Windows sees changes made on this computer when it next looks, which may take a 
 | `kind` | `catalog`, `saved` (made with `image save`) or `automatic` (made by the first machine with setup scripts) |
 | `cached` | It is on this computer. For the `macos` catalog entry, the cache contains an Apple restore image. Creation checks Apple for the current compatible build |
 | `size`, `user`, `created` | Optional. Only for images made from machines |
+| `base` | Optional. The image that this one was saved on top of with `image save --on-top`: its layers are this image's, so that one can't be deleted while this one exists. Left out for an image that stands alone |
+| `min_cpus`, `min_memory`, `min_disk` | Optional. The least that a machine of the image has: processors, memory in bytes, and disk size in bytes. `create` fails with `invalid-argument` for less, naming what is needed. One that isn't known yet is left out: all of them for `macos` until a restore image is in the cache, and `min_disk`. The minimums of `macos` come from the newest restore image in the cache, which `create macos` without `--ipsw` checks before it downloads anything: a newer one from Apple may need more, which the installation then says. `create macos --ipsw` is checked against the file that it is given. For a catalog Linux image that hasn't been downloaded, `min_disk` is its disk's size when this build was made, which the download may change |
+
+An image that was saved from a machine needs a disk as large as the machine's, and the memory and processors of its system: a Linux image 1 processor and 256 MiB, a Windows image 1 processor and 2 GiB, a Mac image what Apple's restore image said. A Windows 11 image from Microsoft needs a disk of 32 GiB.
+
+#### Images on top of others
+
+`image save <machine> <name>` writes the machine's whole disk into one new compressed layer. Its time and its room are those of the disk, and it shares nothing with the image that the machine was made from. `image save <machine> <name> --on-top` saves only what the machine wrote since it was made. The image's layer is the machine's own layer, sealed as `snapshot` seals it, on the layers that the machine was built on, which are the image that it was made from and whatever snapshots lie between. Nothing is compressed again or copied, so the time and the `size` of the image are those of what the machine wrote, not of its disk. The machine goes on with a new layer on top.
+
+- An image that others are built on can't be deleted: `in-use`, naming the images, and the machines too. So can't an image whose layers machines or images stand on. The source machine of an image saved on top stands on it until it is deleted, so `image save --delete` is how to replace an image by one on top of it.
+- `rename` has the images that are built on one name it as their `base`.
+- `image export` writes an image on top of others whole, as one layer, which takes as long as `image save` without `--on-top` and as much room as the disk holds. `image import` makes an image of its own, with no `base`.
+- On a Mac there are no layers: an image is a copy of the disk made by APFS cloning, which also shares what the machine hasn't changed and takes room for what it writes. `--on-top` records `base` and holds the image to the same rule for deleting. A store on another file system copies the whole disk.
+- Snapshots between an image and the machine that was saved on top of it are in the new image's layers.
+
+#### Windows images
+
+`image save` works for Windows machines, whole and on top, and `create <image>` makes a Windows machine of one. The image holds the disk and the firmware's variables (the boot entry), which the new machine starts with. It needs the same host as the machine had: an image of an arm64 machine on an x64 computer is `unsupported`.
+
+A machine made of an image is the same Windows, with the accounts and files of the machine that was saved. Setup doesn't run again. Its first start gives it a new machine GUID and, if the name differs, renames the computer after the machine, which restarts Windows once. `wait` returns after that. The security identifier (SID) of the computer is the one of the machine that was saved, as Windows only changes it with Sysprep, so don't join such machines to a domain. `--iso`, `--edition`, `--language`, `--ipsw`, `--password` and `--user` with another account fail with `invalid-argument`, as the image has its own.
+
+How deep: at most 16 images can be saved on top of each other, and an image stands on 62 layers at most, itself and the layers under it, whichever comes first. A machine made from it has a layer of its own, and a snapshot of its own, which is the 64 that a disk takes. `image save --on-top` beyond either fails with `invalid-argument`, saying to save without `--on-top`, which makes an image of its own. A snapshot that would pass 63 layers fails the same way.
+
+What reading through layers costs: nothing is read or searched below the layer that holds a cluster, beyond a lookup in the map of each layer in between. Every layer's map is read into memory when the disk is opened, 12 bytes for each 64 KiB of the disk: 12 MiB a layer for a disk of 64 GiB. Measured on this computer (Apple silicon, 64 GiB disk, 1 GiB of data in the lowest layer, a few clusters in each layer above it, read from the top, from the page cache; `cargo test --release -p disk --test depth -- --ignored`):
+
+| Layers | Open | Memory | Sequential 1 MiB reads | Random 4 KiB reads |
+|---|---|---|---|---|
+| 1 | 1 ms | | 8135 MiB/s | 137167 a second (536 MiB/s) |
+| 8 | 4 ms | | 8207 MiB/s | 131289 a second (513 MiB/s) |
+| 16 | 7 ms | | 8247 MiB/s | 130255 a second (509 MiB/s) |
+| 32 | 14 ms | | 7757 MiB/s | 118965 a second (465 MiB/s) |
+| 63 | 52 ms | 372 MiB | 6295 MiB/s | 92838 a second (363 MiB/s) |
+
+So a disk of 16 layers reads as fast as one of 1, within the noise, and one of 63 at 70 to 75 per cent. A guest's own disk is slower than any of these, and what a read costs there is that of the clusters it wasn't in the page cache for.
 
 ### Snapshot
 
@@ -156,24 +200,24 @@ What the agent in a running guest reports:
 |---|---|
 | `version` | `{"name": "svm", "version": "0.1.0", "api": 1}` |
 | `images [--all]` | `{"images": [Image]}` |
-| `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
+| `create <image> ...` | `{"machine": Machine}`. Reports progress. A machine of any image, saved ones included, needs the image's `min_cpus`, `min_memory` and `min_disk`: less is `invalid-argument`, and nothing is made. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
-| `create windows [--iso <file> \| --language <name>] [--edition <name>]` | `{"machine": Machine}`. Without `--iso`, downloads Windows 11 from Microsoft, in `--language` (Microsoft's name for it, such as `French`, or a language tag, such as `fr`), or else in the first of the user's languages that Microsoft offers, or English. A refusal from Microsoft, a `--language` it doesn't offer that day, or a page without a checksum for the language, is `download`; the message names `--iso`. Reports progress while QEMU, the virtio-win drivers, OpenSSH and Windows download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
-| `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
+| `create windows [--iso <file> \| --language <name>] [--edition <name>]` | `{"machine": Machine}`. Without `--iso`, downloads Windows 11 from Microsoft, in `--language` (Microsoft's name for it, such as `French`, or a language tag, such as `fr`), or else in the first of the user's languages that Microsoft offers, or English. A refusal from Microsoft, a `--language` it doesn't offer that day, or a page without a checksum for the language, is `download`; the message names `--iso`. Reports progress while QEMU, the virtio-win drivers, OpenSSH and Windows download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `unsupported` |
+| `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins. A Mac fails with `limit` when two others are running, which is all that macOS allows: stop one, then start it again |
 | `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
 | `share <machine> <folder> [--name <name>] [--read-only]` | `{"share": Share}`. Without a name, the share is named after the folder's last part. A running machine gets it at once: the answer comes once the guest has mounted it, or once that has been asked of a guest that is still starting. A machine started by an older build gets it at its next start, and the command fails with `protocol` |
 | `unshare <machine> <name>` | `{"unshared": "<name>"}`. A running machine lets go of it at once, or, if an older build started it, at its next start, and the command fails with `protocol` |
 | `info <machine>` | `{"machine": Machine, "guest": Guest or null, "guest_error": Error or null}`. `guest` is `null` for a machine that isn't running. `guest_error` is set when the agent didn't answer |
 | `wait <machine>` | `{"guest": Guest}`. Reports progress |
-| `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream |
+| `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream. On Windows `exec` and `cp` run as the machine's account, an administrator with an elevated token, and `--user` takes another real account (`root` and `SYSTEM` give `io`, `Couldn't sign in`). To run as SYSTEM, have the task scheduler do it (`schtasks /create ... /ru SYSTEM`) |
 | `cp <from> <to>` | `{"copied": {"from": "...", "to": "..."}}` |
 | `snapshot <machine> <name>` | `{"snapshot": Snapshot}`. `invalid-argument` while Windows is still being installed |
 | `snapshots <machine>` | `{"snapshots": [Snapshot]}` |
 | `revert <machine> <name>` | `{"machine": Machine, "reverted": "<name>"}` |
 | `delete-snapshot <machine> <name>` | `{"machine": Machine, "deleted": "<name>"}` |
-| `image save <machine> <name>` | `{"image": Image}`. Reports progress |
+| `image save <machine> <name> [--delete] [--on-top]` | `{"image": Image}`. Reports progress. Linux, Windows and Mac machines. `--on-top` saves only what the machine wrote, on the image it was made from: see [Images on top of others](#images-on-top-of-others). `--delete` deletes the machine once it is saved. A running machine is stopped, and started again unless `--delete`. `invalid-argument` while Windows is still being installed |
 | `image rename <image> <name>` | `{"image": Image}` |
 | `image delete <image>` | `{"deleted": "<image>"}` |
 | `image export <image> <file>` | `{"exported": "<image>", "file": "<file>"}` |
@@ -230,3 +274,5 @@ A chosen `SVM_RUNTIME` is made, for this user alone, if it isn't there. Keep its
 ## Changes to this API
 
 Within version 1, a newer program may add fields to objects, codes to errors, values to `progress` and `state`, and new commands. It doesn't rename, remove or change the meaning of anything. A client should ignore what it doesn't know. Anything else is version 2.
+
+One exception was made on purpose, in the release that added `limit` and images on top of others: `--nested` and `--script` for a macOS or Windows guest used to answer `invalid-argument` (exit status 2), and now answer `unsupported` (exit status 1), as that is what they are: a guest that can't do it. `--ipsw` for a Windows guest still answers `invalid-argument`.

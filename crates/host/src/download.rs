@@ -206,15 +206,30 @@ pub(crate) fn fetch_ipsw(
     Ok((file, version))
 }
 
-pub(crate) fn has_ipsw(cache: &Path) -> bool {
-    std::fs::read_dir(cache.join("restore")).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
+/// The restore images that downloads left in the cache, whole ones only.
+fn ipsws(cache: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(cache.join("restore"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
             entry.file_name().to_str().is_some_and(|name| {
                 name.strip_suffix(".ipsw")
                     .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             })
         })
-    })
+}
+
+pub(crate) fn has_ipsw(cache: &Path) -> bool {
+    ipsws(cache).next().is_some()
+}
+
+/// The newest restore image in the cache, if there is one.
+pub(crate) fn cached_ipsw(cache: &Path) -> Option<PathBuf> {
+    ipsws(cache)
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .max()
+        .map(|(_, path)| path)
 }
 
 pub(crate) fn agent() -> ureq::Agent {
@@ -516,6 +531,7 @@ mod tests {
             url: format!("{address}/disk.img"),
             checksums: format!("{address}/sums"),
             algorithm: Algorithm::Sha256,
+            disk: 0,
         };
         let cache = std::env::temp_dir().join(format!("download-test-{}", crate::random_hex(4).unwrap()));
         // What an earlier attempt left isn't the start of this image.

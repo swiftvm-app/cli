@@ -38,6 +38,8 @@ pub enum ErrorCode {
     TimedOut,
     /// An image that machines are built on, which can't go before they do.
     InUse,
+    /// A limit of this computer, which frees up when something stops: another try later may work.
+    Limit,
     /// A code from a newer version.
     #[serde(other)]
     Unknown,

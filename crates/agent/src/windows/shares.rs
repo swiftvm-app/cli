@@ -27,7 +27,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Where what the host asked for last is kept: by this program, in Program Files, which only
 /// administrators and SYSTEM may change. What is kept there SYSTEM maps as Windows starts.
-fn saved() -> Option<PathBuf> {
+pub fn saved() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("shares.json"))
 }
 
@@ -68,6 +68,66 @@ fn parse(mount: &Mount) -> Option<(String, String)> {
     ))
 }
 
+/// The name that the host's address goes by in the guest. Windows puts a UNC path with an address
+/// in the Internet zone: a program on it asks first, which no one is there to answer, and
+/// SmartScreen looks at it. A path with a name is in the Local intranet, as a file server's is.
+const HOST_NAME: &str = "svm-host";
+
+/// `location` with the host's name in place of its address, once the name is in the hosts file.
+/// What isn't an address is left as it is.
+fn named(location: &str) -> String {
+    let Some(rest) = location.strip_prefix(r"\\") else {
+        return location.to_string();
+    };
+    let Some((address, after)) = rest.split_once('@') else {
+        return location.to_string();
+    };
+    if address.parse::<std::net::Ipv4Addr>().is_err() {
+        return location.to_string();
+    }
+    let hosts =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\drivers\etc\hosts");
+    if write_name(&hosts, address).is_err() {
+        // Without the name, the address still maps: the programs on it ask first.
+        return location.to_string();
+    }
+    format!(r"\\{HOST_NAME}@{after}")
+}
+
+/// Has the hosts file at `path` give `address` the name, and no other address.
+fn write_name(path: &std::path::Path, address: &str) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut lines = Vec::new();
+    let mut named = false;
+    for line in text.lines() {
+        let words: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+        if !words
+            .iter()
+            .skip(1)
+            .any(|word| word.eq_ignore_ascii_case(HOST_NAME))
+        {
+            lines.push(line.to_string());
+        } else if !named && words == [address, HOST_NAME] {
+            lines.push(line.to_string());
+            named = true;
+        }
+    }
+    if !named {
+        lines.push(format!("{address} {HOST_NAME}"));
+    }
+    let mut new = lines.join("\r\n");
+    new.push_str("\r\n");
+    if new == text {
+        return Ok(());
+    }
+    std::fs::write(path, new)
+}
+
 fn run(program: &str, arguments: &[&str]) -> std::io::Result<Output> {
     Command::new(program).args(arguments).output()
 }
@@ -78,6 +138,7 @@ fn map(location: &str, drive: &str) -> Result<(), Error> {
     _ = run("sc.exe", &["config", "WebClient", "start=", "auto"]);
     _ = run("net.exe", &["start", "WebClient"]);
     unmap(drive);
+    let location = &named(location);
     let output = run("net.exe", &["use", drive, location, "/persistent:no"])
         .map_err(|error| Error::new(ErrorCode::Guest, format!("Couldn't run net.exe: {error}.")))?;
     if !output.status.success() {
@@ -179,6 +240,37 @@ pub fn restore() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hosts_file_names_the_host_once() {
+        let folder = std::env::temp_dir().join(format!("svm-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let hosts = folder.join("hosts");
+        let read = || std::fs::read_to_string(&hosts).unwrap();
+
+        // No file, and a file that has other names.
+        write_name(&hosts, "10.0.2.2").unwrap();
+        assert_eq!(read(), "10.0.2.2 svm-host\r\n");
+        std::fs::write(&hosts, "# names\r\n127.0.0.1 localhost\r\n").unwrap();
+        write_name(&hosts, "10.0.2.2").unwrap();
+        assert_eq!(read(), "# names\r\n127.0.0.1 localhost\r\n10.0.2.2 svm-host\r\n");
+        // Again: nothing changes. Another address for the name replaces the first.
+        write_name(&hosts, "10.0.2.2").unwrap();
+        assert_eq!(read(), "# names\r\n127.0.0.1 localhost\r\n10.0.2.2 svm-host\r\n");
+        write_name(&hosts, "10.0.2.3").unwrap();
+        assert_eq!(read(), "# names\r\n127.0.0.1 localhost\r\n10.0.2.3 svm-host\r\n");
+        // A commented line isn't one.
+        std::fs::write(&hosts, "#10.0.2.2 svm-host\r\n").unwrap();
+        write_name(&hosts, "10.0.2.2").unwrap();
+        assert_eq!(read(), "#10.0.2.2 svm-host\r\n10.0.2.2 svm-host\r\n");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_an_address_gets_the_name() {
+        assert_eq!(named(r"\\host.example@80\a"), r"\\host.example@80\a");
+        assert_eq!(named("not a location"), "not a location");
+    }
 
     fn mount(tag: &str, path: &str) -> Mount {
         Mount {

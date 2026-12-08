@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken,
 };
 
+use crate::instance::{Identity, Plan};
 use crate::serve::Agent;
 
 /// How long to wait before the port is opened again, when it isn't there or its stream ended.
@@ -172,10 +173,86 @@ fn loopback_pair() -> io::Result<(TcpStream, TcpStream)> {
     ))
 }
 
+/// Where the ID of the machine that the system was last set up as is kept.
+fn noted_instance() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
+        .join(NAME)
+        .join("instance")
+}
+
+/// The identity that a disc in one of the drives holds, if one does.
+fn disc_identity() -> Option<Identity> {
+    let file = Identity::file_name();
+    ('D'..='Z')
+        .find_map(|letter| std::fs::read(format!(r"{letter}:\{file}")).ok())
+        .and_then(|bytes| Identity::parse(&bytes))
+}
+
+/// Sets the system up as the machine that the disc names, if it hasn't been. Returns whether
+/// Windows is restarting for it, which takes the new name.
+fn set_up_identity() -> bool {
+    let Some(identity) = disc_identity() else {
+        return false;
+    };
+    let noted = std::fs::read_to_string(noted_instance()).ok();
+    let name_now = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let plan = identity.plan(noted.as_deref(), &name_now);
+    if plan == Plan::Nothing {
+        return false;
+    }
+    eprintln!(
+        "Setting the system up as {} ({}).",
+        identity.computer_name, identity.instance
+    );
+    // The new name is passed through the environment, which no quoting can break out of.
+    let script = "$ErrorActionPreference = 'Stop'; \
+        Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid -Value ([guid]::NewGuid().ToString()); \
+        if ($env:COMPUTERNAME -ne $env:SVM_COMPUTER_NAME) { Rename-Computer -NewName $env:SVM_COMPUTER_NAME -Force }";
+    let done = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .env("SVM_COMPUTER_NAME", &identity.computer_name)
+        .status();
+    if !done.is_ok_and(|status| status.success()) {
+        eprintln!("Couldn't set the system up as {}.", identity.computer_name);
+        return false;
+    }
+    // What the source machine mapped is no use to this one, which the host maps its own for.
+    if let Some(saved) = crate::shares::saved() {
+        _ = std::fs::remove_file(saved);
+    }
+    let noted_path = noted_instance();
+    if let Some(folder) = noted_path.parent() {
+        _ = std::fs::create_dir_all(folder);
+    }
+    if let Err(error) = std::fs::write(&noted_path, &identity.instance) {
+        eprintln!("Couldn't note the ID: {error}");
+        return false;
+    }
+    if plan == Plan::Rename {
+        let restart = std::process::Command::new("shutdown.exe")
+            .args(["/r", "/t", "0", "/f"])
+            .status();
+        return restart.is_ok_and(|status| status.success());
+    }
+    false
+}
+
 /// Serves the host's channels for as long as this program runs: the port is opened again
 /// whenever its stream ends, as it does when the host's side goes away.
 pub fn serve(agent: Arc<Agent>) -> ExitCode {
     enable_privileges();
+    // Before the host's first connection: its commands are for the machine that it is to be.
+    if set_up_identity() {
+        // Windows restarts, and the scheduler starts this program again.
+        std::thread::sleep(Duration::from_secs(300));
+    }
     std::thread::spawn(remove_replaced);
     std::thread::spawn(crate::shares::restore);
     let mut said = false;

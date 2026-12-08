@@ -411,6 +411,30 @@ impl Seed<'_> {
     }
 }
 
+/// What the seed disc of a machine made from the image of an installed Windows holds: who the
+/// machine is. Windows is installed on its disk already, with the account of the machine that
+/// the image was saved from, so the disc only says what the agent renames the computer to, and
+/// which machine this is. The agent notes the instance that it has set the system up as, and sets
+/// it up again only for another.
+pub(crate) struct Identity<'a> {
+    /// The machine's ID, which no other machine has.
+    pub instance: &'a str,
+    pub computer_name: &'a str,
+}
+
+impl Identity<'_> {
+    /// The name of its file on the disc. The agent looks for it.
+    pub fn file_name() -> String {
+        format!("{NAME}-identity.json")
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let text = serde_json::json!({ "instance": self.instance, "computer_name": self.computer_name });
+        let files = BTreeMap::from([(Self::file_name(), text.to_string().into_bytes())]);
+        iso::write(path, &format!("{NAME}-IDENTITY").to_ascii_uppercase(), &files)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +445,27 @@ mod tests {
         assert_eq!(computer_name("a-very-long-machine-name"), "a-very-long-mac");
         assert_eq!(computer_name("123"), "win-123");
         assert_eq!(computer_name("windows-11-pro-"), "windows-11-pro");
+    }
+
+    #[test]
+    fn a_disc_that_names_a_machine_holds_one_file() {
+        let path = std::env::temp_dir().join(format!("{NAME}-identity-test-{}.iso", std::process::id()));
+        Identity {
+            instance: "0123",
+            computer_name: "dev",
+        }
+        .write(&path)
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        // Joliet names the file in UCS-2, which is what Windows reads.
+        let name: Vec<u8> = Identity::file_name()
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert!(bytes.windows(name.len()).any(|window| window == name));
+        assert!(text.contains(r#""computer_name":"dev""#) && text.contains(r#""instance":"0123""#));
     }
 
     #[test]

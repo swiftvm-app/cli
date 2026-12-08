@@ -24,6 +24,10 @@ if ($drivers) {
 # The clock that the host sets is in UTC, which Windows otherwise takes the hardware's for.
 & reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' /v RealTimeIsUniversal /t REG_DWORD /d 1 /f
 
+# No hibernation file, and so no fast startup: a machine that is shut down is off, and what its
+# disk holds is all of it, which an image of it depends on.
+& powercfg.exe /hibernate off
+
 # The host's shared folders come over WebDAV, which Windows maps as a drive with a service of its
 # own. It is off until it is needed, and takes files of 50 MB at most unless told otherwise.
 $webClient = 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'

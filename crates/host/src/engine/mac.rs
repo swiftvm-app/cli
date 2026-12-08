@@ -17,7 +17,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL,
 };
@@ -79,15 +79,59 @@ fn failed(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Engine, what.to_string())
 }
 
-fn said(error: Retained<NSError>) -> Error {
+/// `VZErrorVirtualMachineLimitExceeded` of `VZErrorDomain`: too many machines are running.
+const LIMIT_EXCEEDED: isize = 6;
+
+/// The error that an error of the framework says it was caused by, if it says.
+fn underlying(error: &NSError) -> Option<Retained<NSError>> {
+    // Safety: the key is a constant of Foundation.
+    let key = unsafe { objc2_foundation::NSUnderlyingErrorKey };
+    error.userInfo().objectForKey(key)?.downcast::<NSError>().ok()
+}
+
+/// Whether the framework refused because too many machines run, in `error` or in what it says
+/// caused it: the installer reports that as a failure to start, with the limit under it.
+fn is_limit(error: &NSError) -> bool {
+    let mut next = Some(error.retain());
+    for _ in 0..4 {
+        let Some(error) = next else {
+            return false;
+        };
+        if error.code() == LIMIT_EXCEEDED && error.domain().to_string() == "VZErrorDomain" {
+            return true;
+        }
+        next = underlying(&error);
+    }
+    false
+}
+
+/// What the framework's error says, as an error of ours: the framework's refusal to run another
+/// machine than it allows is a `limit`, which a retry gets past once one has stopped.
+fn engine_error(error: &NSError) -> Error {
+    if is_limit(error) {
+        let cause = underlying(error).map_or_else(
+            || error.localizedDescription(),
+            |cause| cause.localizedDescription(),
+        );
+        return Error::new(
+            ErrorCode::Limit,
+            format!(
+                "This Mac runs as many virtual machines as it allows already: {cause} Stop one, then try again."
+            ),
+        );
+    }
     failed(error.localizedDescription())
+}
+
+fn said(error: Retained<NSError>) -> Error {
+    engine_error(&error)
 }
 
 fn outcome(error: *mut NSError) -> Result<()> {
     // Safety: the framework passes nil or an error that lives for the length of the call.
     match unsafe { error.as_ref() } {
         None => Ok(()),
-        Some(error) => Err(failed(error.localizedDescription())),
+        Some(error) => Err(engine_error(error)),
     }
 }
 
@@ -580,5 +624,39 @@ impl Engine for Machine {
             // A guest that doesn't listen gets no answer at all.
             Err(_) => Err(unanswered()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frameworks_limit_of_machines_is_a_limit() {
+        let error = |domain: &str, code: isize| {
+            // Safety: a domain, a code and no user information.
+            unsafe { NSError::errorWithDomain_code_userInfo(&NSString::from_str(domain), code, None) }
+        };
+        assert_eq!(
+            engine_error(&error("VZErrorDomain", LIMIT_EXCEEDED)).code,
+            ErrorCode::Limit
+        );
+        // The installer says that it couldn't start, and the limit is what it says caused that.
+        let wrapped = unsafe {
+            let key = objc2_foundation::NSUnderlyingErrorKey;
+            let cause = error("VZErrorDomain", LIMIT_EXCEEDED);
+            let info = NSDictionary::from_retained_objects(
+                &[key],
+                &[Retained::into_super(Retained::into_super(cause))],
+            );
+            NSError::errorWithDomain_code_userInfo(&NSString::from_str("VZErrorDomain"), 10007, Some(&info))
+        };
+        assert_eq!(engine_error(&wrapped).code, ErrorCode::Limit);
+        // The same number of another domain, and another number of this one, are failures.
+        assert_eq!(
+            engine_error(&error("Other", LIMIT_EXCEEDED)).code,
+            ErrorCode::Engine
+        );
+        assert_eq!(engine_error(&error("VZErrorDomain", 1)).code, ErrorCode::Engine);
     }
 }

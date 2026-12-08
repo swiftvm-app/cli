@@ -40,6 +40,58 @@ const SAVE_LEVEL: i32 = 19;
 const EXPORTED_NOTE: &str = "image.json";
 /// The name of its layer there.
 const EXPORTED_LAYER: &str = "image.layer";
+/// The name of the firmware variables of a Windows image there.
+const EXPORTED_VARIABLES: &str = "image.vars";
+/// The most that the firmware variables of a Windows image take, which an import reads.
+const MOST_VARIABLES: u64 = 128 << 20;
+
+/// The least that a machine of an image has: processors, memory and disk, in bytes. A field is
+/// `None` while it isn't known, which is so for `macos` until a restore image is cached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Minimum {
+    pub cpus: Option<u32>,
+    pub memory: Option<u64>,
+    pub disk: Option<u64>,
+}
+
+/// Sizes as people say them: whole gibibytes or mebibytes, rounded up.
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 && bytes.is_multiple_of(1 << 30) {
+        format!("{} GiB", bytes >> 30)
+    } else {
+        format!("{} MiB", bytes.div_ceil(1 << 20))
+    }
+}
+
+impl Minimum {
+    /// Fails, saying what `image` needs, when a machine with these resources is less than that.
+    /// `images` shows the same numbers, so what a caller reads there is what this refuses.
+    pub(crate) fn check(&self, image: &str, cpus: u32, memory: u64, disk: u64) -> Result<()> {
+        let invalid = |message: String| Err(Error::new(ErrorCode::InvalidArgument, message));
+        if let Some(least) = self.cpus.filter(|least| cpus < *least) {
+            return invalid(format!(
+                "\"{image}\" needs at least {least} processor{}, and {cpus} {} asked for.",
+                if least == 1 { "" } else { "s" },
+                if cpus == 1 { "was" } else { "were" },
+            ));
+        }
+        if let Some(least) = self.memory.filter(|least| memory < *least) {
+            return invalid(format!(
+                "\"{image}\" needs at least {} of memory, and {} was asked for.",
+                size_text(least),
+                size_text(memory)
+            ));
+        }
+        if let Some(least) = self.disk.filter(|least| disk < *least) {
+            return invalid(format!(
+                "\"{image}\" needs a disk of at least {}, and {} was asked for.",
+                size_text(least),
+                size_text(disk)
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// What a machine is created from.
 enum Source {
@@ -192,6 +244,36 @@ pub struct ImageSummary {
     /// Seconds since 1970. Only for one made from a machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<u64>,
+    /// The image that it was saved on top of, whose layers it is built on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The least that a machine of the image has: processors, memory in bytes and disk size in
+    /// bytes. `create` refuses less. A field that isn't known yet is left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_cpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_memory: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_disk: Option<u64>,
+}
+
+impl ImageSummary {
+    fn new(id: String, name: String, os: GuestOs, kind: ImageKind, cached: bool, least: Minimum) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            os,
+            cached,
+            size: None,
+            user: None,
+            created: None,
+            base: None,
+            min_cpus: least.cpus,
+            min_memory: least.memory,
+            min_disk: least.disk,
+        }
+    }
 }
 
 /// A snapshot of a machine's disk.
@@ -303,6 +385,38 @@ fn check_snapshot_name(name: &str) -> Result<()> {
             ),
         )
     })
+}
+
+/// Refuses firmware variables in an archive whose header says that they are more than
+/// [`MOST_VARIABLES`], or not `expected` when that is known, instead of keeping part of them.
+fn check_variables_size(size: u64, expected: Option<u64>) -> std::result::Result<(), String> {
+    if size == 0 || size > MOST_VARIABLES {
+        return Err(format!(
+            "its firmware variables are {size} bytes, which is not a size that any firmware has"
+        ));
+    }
+    match expected {
+        Some(expected) if size != expected => Err(format!(
+            "its firmware variables are {size} bytes, and QEMU's are {expected}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Adds a file of `length` bytes that `data` holds to a tar archive, as `name`.
+fn append(
+    builder: &mut tar::Builder<impl Write>,
+    name: &str,
+    length: u64,
+    modified: u64,
+    data: &mut dyn Read,
+) -> std::io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(length);
+    header.set_mode(0o644);
+    header.set_mtime(modified);
+    header.set_cksum();
+    builder.append_data(&mut header, name, data)
 }
 
 /// The hash that a sealed layer's file is named by.
@@ -459,40 +573,37 @@ impl Host {
     pub fn images(&self, all: bool) -> Vec<ImageSummary> {
         let mut found: Vec<ImageSummary> = images::catalog()
             .into_iter()
-            .map(|image| ImageSummary {
-                os: GuestOs::Linux,
-                cached: download::cached(&self.cache, &image).is_some(),
-                id: image.id,
-                name: image.name,
-                kind: ImageKind::Catalog,
-                size: None,
-                user: None,
-                created: None,
+            .map(|image| {
+                let least = self.minimum(&Source::Catalog(image.clone()));
+                ImageSummary::new(
+                    image.id.clone(),
+                    image.name.clone(),
+                    GuestOs::Linux,
+                    ImageKind::Catalog,
+                    download::cached(&self.cache, &image).is_some(),
+                    least,
+                )
             })
             .collect();
         if engine::windows_supported() && matches!(saved::find(&self.store, "windows"), Ok(None)) {
-            found.push(ImageSummary {
-                id: "windows".into(),
-                name: "Windows 11, from Microsoft".into(),
-                os: GuestOs::Windows,
-                kind: ImageKind::Catalog,
-                cached: false,
-                size: None,
-                user: None,
-                created: None,
-            });
+            found.push(ImageSummary::new(
+                "windows".into(),
+                "Windows 11, from Microsoft".into(),
+                GuestOs::Windows,
+                ImageKind::Catalog,
+                false,
+                self.minimum(&Source::Windows),
+            ));
         }
         if engine::mac_supported() && matches!(saved::find(&self.store, "macos"), Ok(None)) {
-            found.push(ImageSummary {
-                id: "macos".into(),
-                name: "macOS".into(),
-                os: GuestOs::Macos,
-                kind: ImageKind::Catalog,
-                cached: download::has_ipsw(&self.cache),
-                size: None,
-                user: None,
-                created: None,
-            });
+            found.push(ImageSummary::new(
+                "macos".into(),
+                "macOS".into(),
+                GuestOs::Macos,
+                ImageKind::Catalog,
+                download::has_ipsw(&self.cache),
+                self.minimum(&Source::Macos),
+            ));
         }
         found.extend(
             saved::all(&self.store)
@@ -505,19 +616,63 @@ impl Host {
                             image.hash().ok().map(|hash| layers::path(&self.store, &hash))
                         }
                     };
-                    ImageSummary {
-                        name: image.description(),
-                        os: image.os,
-                        cached: layer.as_ref().is_some_and(|layer| layer.is_file()),
-                        size: layer.as_deref().map(allocated),
-                        id: image.name,
-                        kind: image.kind,
-                        user: Some(image.user),
-                        created: Some(image.created),
-                    }
+                    let mut summary = ImageSummary::new(
+                        image.name.clone(),
+                        image.description(),
+                        image.os,
+                        image.kind,
+                        layer.as_ref().is_some_and(|layer| layer.is_file()),
+                        self.minimum(&Source::Saved(image.clone())),
+                    );
+                    summary.size = layer.as_deref().map(allocated);
+                    summary.user = Some(image.user);
+                    summary.created = Some(image.created);
+                    summary.base = image.base;
+                    summary
                 }),
         );
         found
+    }
+
+    /// The least that a machine of `source` has. `images` shows it, and `create` refuses less.
+    fn minimum(&self, source: &Source) -> Minimum {
+        match source {
+            Source::Catalog(image) => Minimum {
+                cpus: Some(1),
+                memory: Some(SMALLEST_MEMORY),
+                // The file says what the image holds once it is downloaded, which it may have
+                // grown to since this build knew it.
+                disk: Some(
+                    download::cached(&self.cache, image)
+                        .and_then(|file| crate::import::virtual_size(&file).ok())
+                        .unwrap_or(image.disk),
+                ),
+            },
+            Source::Windows => windows::minimum(),
+            Source::Macos => download::cached_ipsw(&self.cache)
+                .and_then(|ipsw| engine::mac_restore_configuration(&ipsw).ok())
+                .map_or_else(Minimum::default, |(requirements, _)| Minimum {
+                    cpus: Some(requirements.cpus),
+                    memory: Some(requirements.memory),
+                    disk: None,
+                }),
+            Source::Saved(image) => match image.os {
+                GuestOs::Linux => Minimum {
+                    cpus: Some(1),
+                    memory: Some(SMALLEST_MEMORY),
+                    disk: Some(image.disk_size),
+                },
+                GuestOs::Windows => Minimum {
+                    disk: Some(image.disk_size),
+                    ..windows::minimum()
+                },
+                GuestOs::Macos => Minimum {
+                    cpus: image.mac_requirements.map(|requirements| requirements.cpus),
+                    memory: image.mac_requirements.map(|requirements| requirements.memory),
+                    disk: Some(image.disk_size),
+                },
+            },
+        }
     }
 
     pub fn list(&self) -> Result<Vec<Machine>> {
@@ -567,7 +722,7 @@ impl Host {
         match &source {
             Source::Windows => return self.create_windows(options, progress),
             Source::Saved(saved) if saved.os == GuestOs::Windows => {
-                return Err(windows::no_saved_images());
+                return self.create_windows_saved(options, saved, progress);
             }
             _ if options.iso.is_some() || options.edition.is_some() || options.language.is_some() => {
                 return Err(Error::new(
@@ -598,22 +753,22 @@ impl Host {
             let available = std::thread::available_parallelism().map_or(1, |count| count.get() as u32);
             DEFAULT_CPUS.min(available)
         });
-        if cpus == 0 {
-            return invalid("A machine needs at least one processor.");
-        }
         if options.nested {
             engine::check_nested()?;
         }
         let memory = options.memory.unwrap_or(DEFAULT_MEMORY);
-        if memory < SMALLEST_MEMORY {
-            return invalid("A machine needs at least 256 MiB of memory.");
-        }
         // Whole mebibytes: a disk's size has to be a number of sectors, whatever their size.
         let asked = match options.disk.map(|disk| disk.checked_next_multiple_of(1 << 20)) {
             Some(None) => return invalid("The disk is too large."),
             Some(Some(disk)) => Some(disk),
             None => None,
         };
+        let wanted = asked.unwrap_or(match &source {
+            Source::Saved(image) => image.disk_size,
+            _ => DEFAULT_DISK,
+        });
+        self.minimum(&source)
+            .check(&options.image, cpus, memory, wanted)?;
         engine::prepare(GuestOs::Linux, &self.cache, &mut |received, total| {
             progress(Progress::DownloadingEngine { received, total })
         })?;
@@ -847,6 +1002,9 @@ impl Host {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if config.os == GuestOs::Macos {
+            self.check_mac_limit(name)?;
         }
         if config.arch != ARCH {
             return Err(Error::new(
@@ -1143,6 +1301,16 @@ impl Host {
         }
         let taken = (|| {
             taken_already(&held.config)?;
+            // A machine whose disk has this many layers can't be opened.
+            let layers = layers::chain(&self.store, &held.top)?.len();
+            if layers + 1 > layers::DEEPEST - 1 {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "\"{name}\" is built on {layers} layers already, which is as many as a disk takes. Revert to an earlier snapshot, or save it as an image without --on-top and make a new machine of that."
+                    ),
+                ));
+            }
             let hash = layers::seal_top(&self.store, &held.top)?;
             let taken = Snapshot {
                 name: snapshot.to_string(),
@@ -1268,19 +1436,31 @@ impl Host {
         Ok(())
     }
 
-    /// Makes an image called `image` of the machine's disk: its layers in one, compressed
-    /// harder. A machine that is running is shut down for it, and started again unless `delete`
-    /// says to delete it once the image is made. An image that can't be made deletes nothing.
+    /// Makes an image called `image` of the machine's disk. A machine that is running is shut
+    /// down for it, and started again unless `delete` says to delete it once the image is made.
+    /// An image that can't be made deletes nothing.
+    ///
+    /// Without `on_top`, its layers become one, compressed harder: an image of its own, which
+    /// takes as much room as the disk holds. With it, the machine's own layer is sealed as the
+    /// image's, on the layers that the machine is built on, which are those of the image that it
+    /// was made from: it takes what the machine wrote since, and what it is built on stays as it
+    /// is for as long as it is.
     pub fn save_image(
         &self,
         name: &str,
         image: &str,
         delete: bool,
+        on_top: bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<ImageSummary> {
         saved::check_new_name(&self.store, image)?;
-        if Config::load(&self.store.find(name)?)?.os == GuestOs::Windows {
-            return Err(windows::no_saved_images());
+        // Before the machine is shut down for it: a disk of discs that Windows is yet to install
+        // from would be an image that doesn't start.
+        if Config::load(&self.store.find(name)?)?.install.is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "Windows is still being installed. Wait until it is before saving an image.",
+            ));
         }
         let held = self.hold_stopped(name)?;
         let from = saved::find(&self.store, &held.config.image)
@@ -1297,6 +1477,7 @@ impl Host {
             user: held.config.user.clone(),
             disk_size: held.config.disk.size,
             from,
+            base: None,
             scripts: Vec::new(),
             key: None,
             created: now(),
@@ -1305,6 +1486,11 @@ impl Host {
             if note.os == GuestOs::Macos {
                 let _changing = self.store.lock()?;
                 saved::check_new_name(&self.store, image)?;
+                // Under the lock: an image that is deleted or renamed meanwhile is the one that
+                // the note names, or none.
+                if on_top {
+                    note.base = self.saved_on_top_of(&held.config, &[])?;
+                }
                 // An older machine installed directly from an IPSW had its allocation checked
                 // by Apple's installer. An older copy may never have been validated.
                 note.mac_requirements = mac_storage::MacRequirements::read(&held.directory)?.or_else(|| {
@@ -1315,16 +1501,63 @@ impl Host {
                 });
                 return mac_storage::save_image(&self.store, &held.directory, &note);
             }
-            let partial = layers::flatten(&self.store, &held.top, SAVE_LEVEL, &mut |fraction| {
-                progress(Progress::Compressing { fraction })
-            })?;
+            let variables = held.directory.join(saved::VARIABLES);
+            if note.os == GuestOs::Windows && !variables.is_file() {
+                return Err(Error::new(
+                    ErrorCode::Image,
+                    format!(
+                        "\"{name}\" has no firmware variables to save: {} isn't there. Start it once.",
+                        variables.display()
+                    ),
+                ));
+            }
+            let chain = if on_top {
+                layers::chain(&self.store, &held.top)?
+            } else {
+                Vec::new()
+            };
+            let (hash, partial) = if on_top {
+                // Checked now, for the depth: the note takes it again under the lock.
+                self.saved_on_top_of(&held.config, &chain)?;
+                if chain.len() + 1 > layers::MOST_IN_AN_IMAGE {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "\"{name}\" is built on {} layers, and an image stands on {} at most. Save it without --on-top, which makes an image of its own.",
+                            chain.len(),
+                            layers::MOST_IN_AN_IMAGE
+                        ),
+                    ));
+                }
+                (Some(layers::seal_top(&self.store, &held.top)?), None)
+            } else {
+                let partial = layers::flatten(&self.store, &held.top, SAVE_LEVEL, &mut |fraction| {
+                    progress(Progress::Compressing { fraction })
+                })?;
+                (None, Some(partial))
+            };
             let published = (|| {
                 let _changing = self.store.lock()?;
                 saved::check_new_name(&self.store, image)?;
-                note.layer = disk::layer::to_hex(&layers::publish(&self.store, &partial)?);
-                saved::write(&self.store, &note)
+                // Again, under the lock: what the image stands on may have been deleted or
+                // renamed since, and the note must name an image that is there.
+                if on_top {
+                    note.base = self.saved_on_top_of(&held.config, &chain)?;
+                }
+                note.layer = match (hash, &partial) {
+                    (Some(hash), _) => disk::layer::to_hex(&hash),
+                    (None, Some(partial)) => disk::layer::to_hex(&layers::publish(&self.store, partial)?),
+                    (None, None) => unreachable!("an image is made either way"),
+                };
+                saved::publish(
+                    &self.store,
+                    &note,
+                    (note.os == GuestOs::Windows).then_some(&variables),
+                )
             })();
-            if published.is_err() {
+            if published.is_err()
+                && let Some(partial) = partial
+            {
                 _ = std::fs::remove_file(partial);
             }
             published
@@ -1338,6 +1571,43 @@ impl Host {
             self.release(name, held)?;
         }
         self.image_summary(image)
+    }
+
+    /// The image that a machine's disk, built on `chain`, was made from, if any: the nearest of
+    /// its layers that an image is. Fails when an image on top of it would be too many images
+    /// on top of each other. A Mac has no layers, so it goes by the image it was created from.
+    fn saved_on_top_of(&self, config: &Config, chain: &[PathBuf]) -> Result<Option<String>> {
+        let base = if config.os == GuestOs::Macos {
+            saved::find(&self.store, &config.image)
+                .ok()
+                .flatten()
+                .filter(|found| found.os == GuestOs::Macos)
+                .map(|found| found.name)
+        } else {
+            let images = saved::all(&self.store);
+            chain
+                .iter()
+                .filter_map(|layer| named_hash(layer))
+                .find_map(|hash| {
+                    let hex = disk::layer::to_hex(&hash);
+                    images
+                        .iter()
+                        .find(|found| found.os != GuestOs::Macos && found.layer == hex)
+                        .map(|found| found.name.clone())
+                        .or_else(|| layers::catalog_image(&self.store, &hash))
+                })
+        };
+        let levels = saved::levels(&self.store, base.as_deref()).max(1);
+        if levels > saved::MOST_LEVELS {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Images are saved on top of each other {} deep at most. Save it without --on-top, which makes an image of its own.",
+                    saved::MOST_LEVELS
+                ),
+            ));
+        }
+        Ok(base)
     }
 
     fn image_summary(&self, image: &str) -> Result<ImageSummary> {
@@ -1367,20 +1637,40 @@ impl Host {
         {
             let _changing = self.store.lock()?;
             let found = self.own_image(image)?;
-            if found.os == GuestOs::Macos {
-                // Copies own all of their boot files, including cloned blocks on APFS.
-                return mac_storage::remove_image(&self.store, image);
-            }
-            let hash = found.hash()?;
-            let machines = layers::dependents(&self.store, &hash);
-            if !machines.is_empty() {
+            let built = saved::dependents(&self.store, &found);
+            // A Mac's copies own their boot files, including cloned blocks on APFS.
+            let machines = if found.os == GuestOs::Macos {
+                Vec::new()
+            } else {
+                layers::dependents(&self.store, &found.hash()?)
+            };
+            if !built.is_empty() || !machines.is_empty() {
+                let mut users = Vec::new();
+                match built.as_slice() {
+                    [] => {}
+                    [only] => users.push(format!("the image {only}")),
+                    several => users.push(format!("the images {}", several.join(", "))),
+                }
+                match machines.as_slice() {
+                    [] => {}
+                    [only] => users.push(format!("the machine {only}")),
+                    several => users.push(format!("the machines {}", several.join(", "))),
+                }
                 return Err(Error::new(
                     ErrorCode::InUse,
                     format!(
-                        "The image \"{image}\" is in use by {}. Delete them first.",
-                        machines.join(", ")
+                        "The image \"{image}\" is in use by {}. Delete {} first.",
+                        users.join(" and "),
+                        if built.len() + machines.len() == 1 {
+                            "it"
+                        } else {
+                            "them"
+                        }
                     ),
                 ));
+            }
+            if found.os == GuestOs::Macos {
+                return mac_storage::remove_image(&self.store, image);
             }
             saved::remove(&self.store, image)?;
         }
@@ -1405,47 +1695,74 @@ impl Host {
         self.image_summary(name)
     }
 
-    /// Writes an image made from a machine to one file, for another computer to import.
+    /// Writes an image made from a machine to one file, for another computer to import. The file
+    /// holds one layer: an image that was saved on top of another is written whole.
     pub fn export_image(&self, image: &str, file: &Path) -> Result<()> {
         let found = self.own_image(image)?;
         if found.os == GuestOs::Macos {
             return Err(mac_storage::archive_unsupported());
         }
         let layer = layers::path(&self.store, &found.hash()?);
+        let header = disk::Header::read(&layer).at("read", &layer)?;
+        let flattened = match header.parent {
+            Some(_) => Some(layers::flatten(&self.store, &layer, SAVE_LEVEL, &mut |_| {})?),
+            None => None,
+        };
         let mut partial = file.as_os_str().to_owned();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        let written = (|| -> std::io::Result<()> {
-            let output = std::fs::File::create(&partial)?;
-            let mut builder = tar::Builder::new(std::io::BufWriter::new(output));
-            let note = serde_json::to_vec_pretty(&SavedImage {
+        let written = (|| -> Result<()> {
+            let source_path = flattened.as_deref().unwrap_or(&layer);
+            let mut note = SavedImage {
                 kind: ImageKind::Saved,
                 key: None,
+                base: None,
                 ..found.clone()
-            })
-            .expect("plain data");
-            let mut header = tar::Header::new_gnu();
-            header.set_size(note.len() as u64);
-            header.set_mode(0o644);
-            header.set_mtime(found.created);
-            header.set_cksum();
-            builder.append_data(&mut header, EXPORTED_NOTE, note.as_slice())?;
-            let mut source = std::fs::File::open(&layer)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_size(source.metadata()?.len());
-            header.set_mode(0o644);
-            header.set_mtime(found.created);
-            header.set_cksum();
-            builder.append_data(&mut header, EXPORTED_LAYER, &mut source)?;
-            builder
-                .into_inner()?
-                .into_inner()
-                .map_err(|error| error.into_error())?
-                .sync_all()
+            };
+            if flattened.is_some() {
+                note.layer =
+                    disk::layer::to_hex(&disk::layer::hash_file(source_path).at("read", source_path)?);
+            }
+            let note = serde_json::to_vec_pretty(&note).expect("plain data");
+            let output = std::fs::File::create(&partial).at("create", &partial)?;
+            let mut builder = tar::Builder::new(std::io::BufWriter::new(output));
+            (|| -> std::io::Result<()> {
+                let created = found.created;
+                append(
+                    &mut builder,
+                    EXPORTED_NOTE,
+                    note.len() as u64,
+                    created,
+                    &mut note.as_slice(),
+                )?;
+                let mut source = std::fs::File::open(source_path)?;
+                append(
+                    &mut builder,
+                    EXPORTED_LAYER,
+                    source.metadata()?.len(),
+                    created,
+                    &mut source,
+                )?;
+                if found.os == GuestOs::Windows {
+                    let path = saved::variables(&self.store, &found.name);
+                    let mut variables = std::fs::File::open(path)?;
+                    let length = variables.metadata()?.len();
+                    append(&mut builder, EXPORTED_VARIABLES, length, created, &mut variables)?;
+                }
+                builder
+                    .into_inner()?
+                    .into_inner()
+                    .map_err(|error| error.into_error())?
+                    .sync_all()
+            })()
+            .at("write", file)
         })();
+        if let Some(flattened) = flattened {
+            _ = std::fs::remove_file(flattened);
+        }
         if let Err(error) = written {
             _ = std::fs::remove_file(&partial);
-            return Err(error).at("write", file);
+            return Err(error);
         }
         std::fs::rename(&partial, file).at("write", file)
     }
@@ -1501,6 +1818,10 @@ impl Host {
         // The rest of what the file says is checked too: it comes from someone else.
         let mut note = note;
         seed::check_user(&note.user).map_err(|_| not_an_image("its account's name can't be used"))?;
+        if note.os == GuestOs::Windows {
+            crate::windows::check_user(&note.user)
+                .map_err(|_| not_an_image("its account's name can't be used"))?;
+        }
         if note.disk_size == 0 || !note.disk_size.is_multiple_of(1 << 20) {
             return Err(not_an_image("its disk's size isn't a number of mebibytes"));
         }
@@ -1517,6 +1838,7 @@ impl Host {
         let folder = layers::directory(&self.store);
         std::fs::create_dir_all(&folder).at("create", &folder)?;
         let partial = folder.join(format!(".import-{}.layer", random_hex(8)?));
+        let partial_variables = folder.join(format!(".import-{}.vars", random_hex(8)?));
         let result = (|| {
             let mut layer = next(EXPORTED_LAYER)?;
             let mut output = std::fs::File::create(&partial).at("create", &partial)?;
@@ -1534,6 +1856,21 @@ impl Host {
                 });
             }
             drop(output);
+            drop(layer);
+            if note.os == GuestOs::Windows {
+                let mut variables = next(EXPORTED_VARIABLES)?;
+                // The size that the header says, before any of it is read: what QEMU would take
+                // for its variables, which is the size of the blank ones that it comes with.
+                let expected = crate::engine::tools::find_qemu(&self.cache)
+                    .ok()
+                    .and_then(|qemu| std::fs::metadata(qemu.variables).ok())
+                    .map(|metadata| metadata.len());
+                check_variables_size(variables.header().size().at("read", file)?, expected)
+                    .map_err(|why| not_an_image(&why))?;
+                let mut output =
+                    std::fs::File::create(&partial_variables).at("create", &partial_variables)?;
+                std::io::copy(&mut variables, &mut output).at("write", &partial_variables)?;
+            }
             let header = disk::Header::read(&partial).map_err(|error| not_an_image(&error.to_string()))?;
             if !header.sealed || header.parent.is_some() {
                 return Err(not_an_image("its layer isn't one sealed layer of its own"));
@@ -1554,17 +1891,21 @@ impl Host {
             let _changing = self.store.lock()?;
             saved::check_new_name(&self.store, &name)?;
             let hash = layers::publish(&self.store, &partial)?;
-            saved::write(
+            let windows = note.os == GuestOs::Windows;
+            saved::publish(
                 &self.store,
                 &SavedImage {
                     name: name.clone(),
                     kind: ImageKind::Saved,
                     layer: disk::layer::to_hex(&hash),
                     key: None,
+                    base: None,
                     ..note
                 },
+                windows.then_some(partial_variables.as_path()),
             )
         })();
+        _ = std::fs::remove_file(&partial_variables);
         if let Err(error) = result {
             _ = std::fs::remove_file(&partial);
             return Err(error);
@@ -1934,15 +2275,17 @@ mod tests {
     fn a_machine_saved_as_an_image_gives_machines_with_its_disk() {
         let host = host("save");
         let original = contents(&host, "m");
-        let saved = host.save_image("m", "dev", false, &mut |_| {}).unwrap();
+        let saved = host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
         assert_eq!(saved.kind, ImageKind::Saved);
         assert_eq!(saved.user.as_deref(), Some("username"));
         assert_eq!(
-            host.save_image("m", "dev", false, &mut |_| {}).unwrap_err().code,
+            host.save_image("m", "dev", false, false, &mut |_| {})
+                .unwrap_err()
+                .code,
             ErrorCode::AlreadyExists
         );
         assert_eq!(
-            host.save_image("m", "debian-13", false, &mut |_| {})
+            host.save_image("m", "debian-13", false, false, &mut |_| {})
                 .unwrap_err()
                 .code,
             ErrorCode::InvalidArgument
@@ -2057,7 +2400,8 @@ mod tests {
             memory: (4 << 30) + (1 << 20),
         };
         required.write(&source).unwrap();
-        host.save_image("m", "original", false, &mut |_| {}).unwrap();
+        host.save_image("m", "original", false, false, &mut |_| {})
+            .unwrap();
         let create = |image: &str, name: &str, cpus, memory| {
             host.create(
                 CreateOptions {
@@ -2078,7 +2422,8 @@ mod tests {
             assert!(!host.store.directory("small").exists());
         }
         create("original", "copy", required.cpus, required.memory).unwrap();
-        host.save_image("copy", "second", false, &mut |_| {}).unwrap();
+        host.save_image("copy", "second", false, false, &mut |_| {})
+            .unwrap();
         assert_eq!(host.own_image("second").unwrap().mac_requirements, Some(required));
         assert_eq!(
             create("second", "small", 2, 4 << 30).unwrap_err().code,
@@ -2146,7 +2491,9 @@ mod tests {
         assert_eq!(host.revert("m", "first").unwrap_err().code, ErrorCode::NotFound);
         std::fs::write(directory.join("hardware-model.bin"), b"model").unwrap();
         assert_eq!(
-            host.save_image("m", "my-mac", false, &mut |_| {}).unwrap().os,
+            host.save_image("m", "my-mac", false, false, &mut |_| {})
+                .unwrap()
+                .os,
             GuestOs::Macos
         );
         assert_eq!(
@@ -2220,6 +2567,419 @@ mod tests {
         );
         installing(None);
         host.snapshot("m", "installed").unwrap();
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    /// Writes `byte` over the first cluster of the machine's disk.
+    fn write_cluster(host: &Host, machine: &str, at: u64, byte: u8) {
+        let top = host.store.directory(machine).join(DISK_FILE);
+        let layer = layers::open(&host.store, &top, &disk::Options::default()).unwrap();
+        layer.write(at, &[byte; 65536]).unwrap();
+        layer.close().unwrap();
+    }
+
+    fn sealed_layers(host: &Host) -> usize {
+        std::fs::read_dir(layers::directory(&host.store))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".layer"))
+            .count()
+    }
+
+    #[test]
+    fn an_image_saved_on_top_takes_what_was_written_and_keeps_its_base() {
+        let host = host("on-top");
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        let whole = host.own_image("dev").unwrap();
+        assert_eq!(whole.base, None);
+        host.create(options("dev", "c"), &mut |_| {}).unwrap();
+        write_cluster(&host, "c", 3 * 65536, 3);
+        let written = contents(&host, "c");
+
+        let web = host.save_image("c", "web", false, true, &mut |_| {}).unwrap();
+        assert_eq!(web.base.as_deref(), Some("dev"));
+        assert_eq!(
+            host.images(false)
+                .iter()
+                .find(|image| image.id == "dev")
+                .unwrap()
+                .base,
+            None
+        );
+        // What it holds is what the machine wrote since: one cluster, not the disk.
+        let layer = host.own_image("web").unwrap();
+        let sealed = layers::path(&host.store, &layer.hash().unwrap());
+        let header = disk::Header::read(&sealed).unwrap();
+        assert!(header.sealed);
+        assert_eq!(header.parent, Some(whole.hash().unwrap()));
+        assert!(web.size.unwrap() < allocated(&layers::path(&host.store, &whole.hash().unwrap())));
+        // The machine goes on, on a new layer, with what it had.
+        assert_eq!(contents(&host, "c"), written);
+        assert_eq!(host.machine("c").unwrap().image, "dev");
+
+        // A machine made from it has its disk, and the other images' stay as they were.
+        host.create(options("web", "d"), &mut |_| {}).unwrap();
+        assert_eq!(contents(&host, "d"), written);
+        write_cluster(&host, "d", 0, 9);
+        host.save_image("d", "more", false, true, &mut |_| {}).unwrap();
+        assert_eq!(host.own_image("more").unwrap().base.as_deref(), Some("web"));
+
+        // Neither an image that others are built on, nor one under them, can go.
+        let in_use = host.delete_image("dev").unwrap_err();
+        assert_eq!(in_use.code, ErrorCode::InUse);
+        // Both are named: the image that stands on it, and the machine that was made from it.
+        assert!(
+            in_use.message.contains("the images more, web"),
+            "{}",
+            in_use.message
+        );
+        assert!(in_use.message.contains("the machines c, d"), "{}", in_use.message);
+        assert_eq!(host.delete_image("web").unwrap_err().code, ErrorCode::InUse);
+        host.delete("c", false).unwrap();
+        host.delete("d", false).unwrap();
+        let in_use = host.delete_image("web").unwrap_err();
+        assert_eq!(in_use.code, ErrorCode::InUse);
+        assert!(in_use.message.contains("more"), "{}", in_use.message);
+        // Renaming one has the images on it name it.
+        host.rename_image("web", "site").unwrap();
+        assert_eq!(host.own_image("more").unwrap().base.as_deref(), Some("site"));
+        assert_eq!(host.delete_image("dev").unwrap_err().code, ErrorCode::InUse);
+
+        // Every layer that an image stands on is kept by a sweep.
+        layers::sweep(&host.store).unwrap();
+        host.create(options("more", "e"), &mut |_| {}).unwrap();
+        assert_ne!(contents(&host, "e"), written);
+        host.delete("e", false).unwrap();
+        host.delete_image("more").unwrap();
+        host.delete_image("site").unwrap();
+        host.delete_image("dev").unwrap();
+        // Only the layer that m is built on is left.
+        assert_eq!(sealed_layers(&host), 1);
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_base_of_an_image_is_one_that_is_there_when_it_is_written() {
+        let host = host("on-top-base");
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        host.create(options("dev", "c"), &mut |_| {}).unwrap();
+        let config = Config::load(&host.store.find("c").unwrap()).unwrap();
+        let chain = layers::chain(&host.store, &host.store.find("c").unwrap().join(DISK_FILE)).unwrap();
+        // Worked out while the image is there, it is the image.
+        assert_eq!(
+            host.saved_on_top_of(&config, &chain).unwrap().as_deref(),
+            Some("dev")
+        );
+        // Worked out again after it went, as a save does under the lock, it names no image.
+        saved::remove(&host.store, "dev").unwrap();
+        assert_eq!(host.saved_on_top_of(&config, &chain).unwrap(), None);
+        // A Mac goes by the image that it was made from, which is none when that is gone too.
+        let mut mac = config.clone();
+        mac.os = GuestOs::Macos;
+        assert_eq!(host.saved_on_top_of(&mac, &[]).unwrap(), None);
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn imported_firmware_variables_have_the_size_that_firmware_has() {
+        let two = 64 << 20;
+        assert!(check_variables_size(two, Some(two)).is_ok());
+        assert!(check_variables_size(two, None).is_ok());
+        // More than any firmware has, nothing, and not QEMU's: refused, not cut short.
+        assert!(check_variables_size(MOST_VARIABLES + 1, None).is_err());
+        assert!(check_variables_size(0, None).is_err());
+        let wrong = check_variables_size(two / 2, Some(two)).unwrap_err();
+        assert!(wrong.contains("QEMU's are 67108864"), "{wrong}");
+    }
+
+    #[test]
+    fn an_image_on_top_of_others_is_exported_whole() {
+        let host = host("on-top-export");
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        host.create(options("dev", "c"), &mut |_| {}).unwrap();
+        write_cluster(&host, "c", 3 * 65536, 3);
+        let written = contents(&host, "c");
+        host.save_image("c", "web", true, true, &mut |_| {}).unwrap();
+        assert!(!host.store.directory("c").exists());
+
+        let file = host.store.root().join("web.image");
+        host.export_image("web", &file).unwrap();
+        host.delete_image("web").unwrap();
+        host.delete_image("dev").unwrap();
+        let imported = host.import_image(&file, Some("copy"), &mut |_| {}).unwrap();
+        assert_eq!(imported.base, None);
+        let layer = host.own_image("copy").unwrap().hash().unwrap();
+        assert_eq!(
+            disk::Header::read(&layers::path(&host.store, &layer))
+                .unwrap()
+                .parent,
+            None
+        );
+        host.create(options("copy", "d"), &mut |_| {}).unwrap();
+        assert_eq!(contents(&host, "d"), written);
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn images_stand_on_each_other_only_so_deep() {
+        let host = host("depth");
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        host.create(options("dev", "c"), &mut |_| {}).unwrap();
+        for level in 1..=saved::MOST_LEVELS {
+            write_cluster(&host, "c", 0, level as u8);
+            host.save_image("c", &format!("level-{level}"), false, true, &mut |_| {})
+                .unwrap();
+        }
+        let error = host
+            .save_image("c", "too-deep", false, true, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("without --on-top"), "{}", error.message);
+        assert!(host.own_image("too-deep").is_err());
+        // An image of its own starts again.
+        host.save_image("c", "fresh", false, false, &mut |_| {}).unwrap();
+        host.create(options("fresh", "d"), &mut |_| {}).unwrap();
+        write_cluster(&host, "d", 0, 99);
+        host.save_image("d", "fresh-2", false, true, &mut |_| {}).unwrap();
+        assert_eq!(host.own_image("fresh-2").unwrap().base.as_deref(), Some("fresh"));
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn a_disk_takes_so_many_layers() {
+        let host = host("layers");
+        let mut taken = 0;
+        let error = loop {
+            match host.snapshot("m", &format!("s{taken}")) {
+                Ok(_) => taken += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(taken, layers::DEEPEST - 2);
+        // A machine with that many layers can't be saved on top, but can be saved whole.
+        let error = host.save_image("m", "web", false, true, &mut |_| {}).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("without --on-top"), "{}", error.message);
+        host.save_image("m", "web", false, false, &mut |_| {}).unwrap();
+        host.create(options("web", "d"), &mut |_| {}).unwrap();
+        host.snapshot("d", "one").unwrap();
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn an_image_says_the_least_a_machine_of_it_has_and_create_refuses_less() {
+        let host = host("minimum");
+        let debian = host
+            .images(false)
+            .into_iter()
+            .find(|image| image.id == "debian-13")
+            .unwrap();
+        assert_eq!(
+            (debian.min_cpus, debian.min_memory, debian.min_disk),
+            (Some(1), Some(SMALLEST_MEMORY), Some(3 << 30))
+        );
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        let dev = host
+            .images(false)
+            .into_iter()
+            .find(|image| image.id == "dev")
+            .unwrap();
+        assert_eq!(
+            (dev.min_cpus, dev.min_memory, dev.min_disk),
+            (Some(1), Some(SMALLEST_MEMORY), Some(8 << 20))
+        );
+        let json = serde_json::to_value(&dev).unwrap();
+        assert_eq!(json["min_disk"], 8 << 20);
+        let refused = |change: fn(&mut CreateOptions)| {
+            let mut asked = options("dev", "c");
+            change(&mut asked);
+            let error = host.create(asked, &mut |_| {}).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            error.message
+        };
+        assert!(refused(|asked| asked.cpus = Some(0)).contains("at least 1 processor"));
+        assert!(refused(|asked| asked.memory = Some(255 << 20)).contains("at least 256 MiB of memory"));
+        assert!(refused(|asked| asked.disk = Some(4 << 20)).contains("at least 8 MiB"));
+        // What the image says is enough.
+        let asked = CreateOptions {
+            cpus: Some(1),
+            memory: Some(SMALLEST_MEMORY),
+            disk: Some(8 << 20),
+            ..options("dev", "c")
+        };
+        host.create(asked, &mut |_| {}).unwrap();
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    /// The machine `m` as a Windows machine that has been installed.
+    fn windows_machine(host: &Host) {
+        let directory = host.store.directory("m");
+        Config::update(&directory, |config| {
+            config.version = store::WINDOWS_CONFIG_VERSION;
+            config.os = GuestOs::Windows;
+            config.image = "windows".into();
+            Ok(())
+        })
+        .unwrap();
+        std::fs::write(directory.join(saved::VARIABLES), b"boot entries").unwrap();
+    }
+
+    #[test]
+    fn windows_machines_are_saved_as_images_whole_and_on_top() {
+        let host = host("windows-images");
+        windows_machine(&host);
+        let original = contents(&host, "m");
+        let directory = host.store.directory("m");
+
+        // Not while its discs are still to install it.
+        Config::update(&directory, |config| {
+            config.install = Some(store::Install {
+                iso: "/isos/Win11.iso".into(),
+                drivers: "/cache/virtio-win.iso".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            host.save_image("m", "win", false, false, &mut |_| {})
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        Config::update(&directory, |config| {
+            config.install = None;
+            Ok(())
+        })
+        .unwrap();
+
+        let win = host.save_image("m", "win", false, false, &mut |_| {}).unwrap();
+        assert_eq!(
+            (win.os, win.min_memory, win.min_disk),
+            (GuestOs::Windows, Some(2 << 30), Some(8 << 20))
+        );
+        assert_eq!(
+            std::fs::read(saved::variables(&host.store, "win")).unwrap(),
+            b"boot entries"
+        );
+        // The firmware's variables belong to the machine: another start of it changes them.
+        std::fs::write(directory.join(saved::VARIABLES), b"changed").unwrap();
+        assert_eq!(
+            std::fs::read(saved::variables(&host.store, "win")).unwrap(),
+            b"boot entries"
+        );
+
+        if engine::windows_supported() {
+            let refused = |change: fn(&mut CreateOptions)| {
+                let mut asked = options("win", "w");
+                change(&mut asked);
+                host.create(asked, &mut |_| {}).unwrap_err()
+            };
+            assert_eq!(
+                refused(|asked| asked.password = Some("x".into())).code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                refused(|asked| asked.user = Some("other".into())).code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(refused(|asked| asked.nested = true).code, ErrorCode::Unsupported);
+            assert_eq!(
+                refused(|asked| asked.scripts = vec!["docker".into()]).code,
+                ErrorCode::Unsupported
+            );
+            assert_eq!(
+                refused(|asked| asked.iso = Some("/x.iso".into())).code,
+                ErrorCode::InvalidArgument
+            );
+            assert_eq!(
+                refused(|asked| asked.memory = Some(1 << 30)).code,
+                ErrorCode::InvalidArgument
+            );
+            let created = host.create(options("win", "w"), &mut |_| {}).unwrap();
+            assert_eq!(
+                (created.os, created.image.as_str(), created.user.as_str()),
+                (GuestOs::Windows, "win", "username")
+            );
+            let machine = host.store.directory("w");
+            let config = Config::load(&machine).unwrap();
+            assert!(config.install.is_none());
+            assert_eq!(config.version, store::WINDOWS_CONFIG_VERSION);
+            assert_eq!(
+                std::fs::read(machine.join(saved::VARIABLES)).unwrap(),
+                b"boot entries"
+            );
+            assert!(machine.join(crate::process::SEED_FILE).is_file());
+            assert_eq!(contents(&host, "w"), original);
+
+            // On top of it, without the discs, with the variables it has now.
+            write_cluster(&host, "w", 0, 5);
+            std::fs::write(machine.join(saved::VARIABLES), b"second").unwrap();
+            let top = host.save_image("w", "win-2", true, true, &mut |_| {}).unwrap();
+            assert_eq!((top.os, top.base.as_deref()), (GuestOs::Windows, Some("win")));
+            assert_eq!(
+                std::fs::read(saved::variables(&host.store, "win-2")).unwrap(),
+                b"second"
+            );
+            assert_eq!(host.delete_image("win").unwrap_err().code, ErrorCode::InUse);
+        } else {
+            host.save_image("m", "win-2", false, true, &mut |_| {}).unwrap();
+        }
+
+        // The variables go where the image goes.
+        host.rename_image("win-2", "win-3").unwrap();
+        assert!(saved::variables(&host.store, "win-3").is_file());
+        assert!(!saved::variables(&host.store, "win-2").exists());
+        let file = host.store.root().join("win.image");
+        host.export_image("win-3", &file).unwrap();
+        let imported = host.import_image(&file, Some("win-4"), &mut |_| {}).unwrap();
+        assert_eq!(imported.os, GuestOs::Windows);
+        assert_eq!(
+            std::fs::read(saved::variables(&host.store, "win-4")).unwrap(),
+            std::fs::read(saved::variables(&host.store, "win-3")).unwrap()
+        );
+        host.delete_image("win-4").unwrap();
+        assert!(!saved::variables(&host.store, "win-4").exists());
+
+        // An archive whose variables are not a size that firmware has is refused, not cut short,
+        // and nothing of it is left.
+        let tampered = |length: u64| {
+            let mut entries = Vec::new();
+            let mut archive = tar::Archive::new(std::fs::File::open(&file).unwrap());
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().to_string_lossy().into_owned();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == EXPORTED_VARIABLES {
+                    data.resize(length as usize, 7);
+                }
+                entries.push((name, data));
+            }
+            let changed = host.store.root().join(format!("changed-{length}.image"));
+            let mut builder = tar::Builder::new(std::fs::File::create(&changed).unwrap());
+            for (name, data) in entries {
+                append(&mut builder, &name, data.len() as u64, 0, &mut data.as_slice()).unwrap();
+            }
+            builder.finish().unwrap();
+            changed
+        };
+        for length in [0, MOST_VARIABLES + 1] {
+            let changed = tampered(length);
+            let refused = host
+                .import_image(&changed, Some("win-5"), &mut |_| {})
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Image, "{length}");
+            assert!(
+                refused.message.contains("firmware variables"),
+                "{}",
+                refused.message
+            );
+            assert!(!saved::variables(&host.store, "win-5").exists());
+            assert!(host.own_image("win-5").is_err());
+        }
+        host.delete_image("win-3").unwrap();
+        assert!(!saved::variables(&host.store, "win-3").exists());
         std::fs::remove_dir_all(host.store.root()).unwrap();
     }
 }

@@ -277,7 +277,7 @@ impl Inner {
             "MOVE" => self.transfer(request, true),
             "COPY" => self.transfer(request, false),
             // Windows sets a file's times and attributes so, and takes no for an error.
-            "PROPPATCH" => Ok(Response::xml(
+            "PROPPATCH" => self.refuse_in_read_only(request).map(|()| Response::xml(
                 207,
                 format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>{}</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>",
@@ -285,8 +285,9 @@ impl Inner {
                 ),
             )),
             // Windows locks a file before it writes it, but nothing else here writes the folders:
-            // every lock is granted, and holds nothing.
+            // every lock is granted, and holds nothing. Not in a folder that nothing writes.
             "LOCK" => {
+                self.refuse_in_read_only(request)?;
                 let token = format!(
                     "opaquelocktoken:{}",
                     crate::random_hex(16).map_err(|_| Failure(500))?
@@ -302,6 +303,14 @@ impl Inner {
             }
             "UNLOCK" => Ok(Response::status(204)),
             _ => Ok(Response::status(405)),
+        }
+    }
+
+    /// Fails with 403 for a request about something in a share that the guest may only read.
+    fn refuse_in_read_only(&self, request: &Request) -> Result<(), Failure> {
+        match self.place(&request.path) {
+            Ok(Place::In { share, .. }) if share.read_only => Err(Failure(403)),
+            _ => Ok(()),
         }
     }
 
@@ -402,7 +411,8 @@ impl Inner {
                 let path = self.readable(&place)?;
                 let metadata = fs::metadata(&path)?;
                 let base = request.path.trim_end_matches('/').to_string();
-                entries.push(entry(&self.href(&base, metadata.is_dir()), &metadata));
+                let read_only = matches!(&place, Place::In { share, .. } if share.read_only);
+                entries.push(entry(&self.href(&base, metadata.is_dir()), &metadata, read_only));
                 if metadata.is_dir() && !depth_zero {
                     let root = match &place {
                         Place::In { share, .. } => share.path.canonicalize()?,
@@ -423,7 +433,7 @@ impl Inner {
                             continue;
                         };
                         let href = self.href(&format!("{base}/{name}"), metadata.is_dir());
-                        entries.push(entry(&href, &metadata));
+                        entries.push(entry(&href, &metadata, read_only));
                     }
                 }
             }
@@ -815,14 +825,23 @@ fn remove(path: &Path) -> io::Result<()> {
 /// A folder's entry, of what may not be on this computer: the list of the folders itself.
 fn folder_entry(href: String, metadata: Option<&fs::Metadata>) -> String {
     let modified = metadata.and_then(|metadata| metadata.modified().ok());
-    properties(&href, true, 0, modified)
+    properties(&href, true, 0, modified, false)
 }
 
-fn entry(href: &str, metadata: &fs::Metadata) -> String {
-    properties(href, metadata.is_dir(), metadata.len(), metadata.modified().ok())
+fn entry(href: &str, metadata: &fs::Metadata, read_only: bool) -> String {
+    properties(
+        href,
+        metadata.is_dir(),
+        metadata.len(),
+        metadata.modified().ok(),
+        read_only,
+    )
 }
 
-fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>) -> String {
+/// `read_only` marks a file with the attribute that Windows' client reads, so that it refuses to
+/// open the file for writing or to delete it itself, instead of keeping the change in its cache
+/// as if the server had taken it, and answering a refusal at the end with nothing.
+fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>, read_only: bool) -> String {
     let seconds = modified
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs());
@@ -846,8 +865,13 @@ fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>)
             "<D:resourcetype/><D:getcontentlength>{size}</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype><D:getetag>\"{size:x}-{seconds:x}\"</D:getetag>"
         )
     };
+    let attributes = if read_only && !folder {
+        "<W:Win32FileAttributes xmlns:W=\"urn:schemas-microsoft-com:\">00000001</W:Win32FileAttributes>"
+    } else {
+        ""
+    };
     format!(
-        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{name}{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{name}{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified>{attributes}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml(href),
         iso_date(seconds),
         http_date(seconds),
@@ -1488,20 +1512,67 @@ mod tests {
     #[test]
     fn read_only_folders_refuse_changes() {
         let fixture = fixture("readonly");
-        let destination = format!("Destination: {}/ro/copied.txt\r\n", fixture.prefix());
+        let into = |name: &str| format!("Destination: {}/ro/{name}\r\n", fixture.prefix());
+        let out = format!("Destination: {}/My%20Files/moved.txt\r\n", fixture.prefix());
+        let copied = into("copied.txt");
+        let renamed = into("renamed.txt");
         for (method, path, headers) in [
             ("PUT", "/ro/new.txt", ""),
+            ("PUT", "/ro/kept.txt", ""),
             ("MKCOL", "/ro/folder", ""),
             ("DELETE", "/ro/kept.txt", ""),
-            ("COPY", "/My%20Files/hello.txt", destination.as_str()),
-            ("MOVE", "/ro/kept.txt", ""),
+            ("DELETE", "/ro", ""),
+            ("COPY", "/My%20Files/hello.txt", copied.as_str()),
+            // A move takes the source away: out of the folder is a change of it too.
+            ("MOVE", "/ro/kept.txt", out.as_str()),
+            ("MOVE", "/ro/kept.txt", renamed.as_str()),
+            ("MOVE", "/My%20Files/hello.txt", renamed.as_str()),
+            ("PROPPATCH", "/ro/kept.txt", ""),
+            ("LOCK", "/ro/kept.txt", ""),
         ] {
             let (status, ..) = fixture.request(method, path, headers, b"x");
-            assert!(matches!(status, 403 | 400), "{method} {path}: {status}");
+            assert_eq!(status, 403, "{method} {path}");
         }
         assert_eq!(fs::read_dir(fixture.root.join("readonly")).unwrap().count(), 1);
+        assert!(fixture.root.join("writable/hello.txt").is_file());
+        assert!(!fixture.root.join("writable/moved.txt").exists());
+        // Reading it, and copying out of it, are what it is for.
         let (status, _, body) = fixture.request("GET", "/ro/kept.txt", "", b"");
         assert_eq!((status, body.as_slice()), (200, &b"kept"[..]));
+        // Windows' client is told that its files are read-only, so that it refuses changes itself.
+        let (status, _, body) = fixture.request("PROPFIND", "/ro/", "Depth: 1\r\n", b"");
+        assert_eq!(status, 207);
+        assert!(String::from_utf8_lossy(&body).contains("Win32FileAttributes"));
+        let (_, _, body) = fixture.request("PROPFIND", "/My%20Files/", "Depth: 1\r\n", b"");
+        assert!(!String::from_utf8_lossy(&body).contains("Win32FileAttributes"));
+        let (status, ..) = fixture.request("PROPFIND", "/ro/", "Depth: 1\r\n", b"");
+        assert_eq!(status, 207);
+        let (status, ..) = fixture.request("COPY", "/ro/kept.txt", out.as_str(), b"");
+        assert_eq!(status, 201);
+        assert_eq!(
+            fs::read(fixture.root.join("writable/moved.txt")).unwrap(),
+            b"kept"
+        );
+        // Where it may be written, the same requests work.
+        let (status, ..) = fixture.request("LOCK", "/My%20Files/hello.txt", "", b"");
+        assert_eq!(status, 200);
+        let (status, ..) = fixture.request("PROPPATCH", "/My%20Files/hello.txt", "", b"");
+        assert_eq!(status, 207);
+    }
+
+    #[test]
+    fn a_large_file_is_read_in_ranges() {
+        let fixture = fixture("ranges");
+        let big: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        fs::write(fixture.root.join("readonly/big.bin"), &big).unwrap();
+        let (status, head, body) =
+            fixture.request("GET", "/ro/big.bin", "Range: bytes=1000000-1999999\r\n", b"");
+        assert_eq!(status, 206, "{head}");
+        assert_eq!(body, big[1_000_000..2_000_000]);
+        let (status, _, body) = fixture.request("GET", "/ro/big.bin", "Range: bytes=2999990-\r\n", b"");
+        assert_eq!((status, body.as_slice()), (206, &big[2_999_990..]));
+        let (status, _, body) = fixture.request("GET", "/ro/big.bin", "", b"");
+        assert_eq!((status, body.len()), (200, big.len()));
     }
 
     #[test]

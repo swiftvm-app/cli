@@ -75,7 +75,7 @@ svm ssh dev-mac
 svm stop dev-mac
 ```
 
-Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Image archive transfer and VNC desktop commands currently support Linux guests.
+Use `snapshot` and `revert` to restore the disk and firmware together. Use `image save` and `create` to copy an installed Mac in the same store. The copy inherits the guest’s accounts and files and receives a new virtual Mac identifier. Shared folders appear in `/Volumes/My Shared Files`, which macOS 13 and later mount by themselves. Programs run from a read-only share if they are signed, as on any Apple silicon Mac, and if the file has no `com.apple.quarantine` attribute: Gatekeeper kills a quarantined one, and nothing in the guest can lift that. Run `xattr -dr com.apple.quarantine <folder>` on this computer. macOS allows two macOS machines at once: a third `start` fails with the error code `limit`. Image archive transfer and VNC desktop commands currently support Linux guests.
 
 When copying an older saved Mac that lacks hardware requirements, pass its original restore image with `--ipsw`. The copy records the CPU and memory requirements for future saves.
 
@@ -106,7 +106,11 @@ svm ssh win
 svm stop win
 ```
 
-Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts, nested virtualization and `image save` don't, yet.
+Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts and nested virtualization don't, yet. `exec` and `cp` run as the machine's account: `--user` takes another real account of the guest, not `root` or `SYSTEM`. Programs on a shared folder run, also from a read-only one, which refuses every change.
+
+`image save` works for Windows too, and `create <image>` makes a machine of it. A new machine starts with its own name and machine GUID, and restarts once to take the name: `wait` returns after that. It keeps the security identifier (SID) of the machine that was saved, so don't join such machines to a domain.
+
+`image save --on-top` saves only what the machine wrote since it was made, on top of the image it was made from, for Linux, Windows and Mac machines alike. That takes the time and room of what was written, not of the whole disk. An image that others are built on can't be deleted. Up to 16 images can be saved on top of each other: [the API document](docs/api.md#images-on-top-of-others) has the limits and what reading through them costs.
 
 ## Release
 

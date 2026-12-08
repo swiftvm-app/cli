@@ -538,6 +538,7 @@ fn make_automatic(directory: &Path, served: &ServedDisk, automatic: &Automatic) 
                     user: config.user.clone(),
                     disk_size: config.disk.size,
                     from: config.image.clone(),
+                    base: None,
                     scripts: automatic.scripts.clone(),
                     key: Some(automatic.key.clone()),
                     created: now(),

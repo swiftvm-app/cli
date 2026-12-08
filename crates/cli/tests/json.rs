@@ -61,6 +61,11 @@ fn images_are_listed_with_their_kind() {
     assert_eq!(debian["os"], "linux");
     assert_eq!(debian["cached"], false);
     assert!(debian["name"].is_string());
+    // What a machine of it has at least, which `create` holds to.
+    assert_eq!(debian["min_cpus"], 1);
+    assert_eq!(debian["min_memory"], 256 << 20);
+    assert!(debian["min_disk"].as_u64().unwrap() >= 3 << 30);
+    assert!(debian.get("base").is_none());
 }
 
 #[test]
@@ -289,6 +294,29 @@ fn mac_restore_options_are_routed_to_the_right_guest() {
 }
 
 #[test]
+fn a_mac_has_no_scripts_and_no_nesting() {
+    let (_, images) = run("mac-options-images", &["images", "--json"]);
+    let supported = images["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|image| image["id"] == "macos");
+    for option in [&["--script", "docker"][..], &["--nested"]] {
+        let words = [&["create", "macos"][..], option, &["--json"]].concat();
+        let (failed, result) = run("mac-options", &words);
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(result["error"]["code"], "unsupported");
+        assert!(
+            supported
+                || result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Apple silicon")
+        );
+    }
+}
+
+#[test]
 fn windows_options_are_routed_and_checked_before_any_download() {
     let (failed, result) = run(
         "linux-iso",
@@ -330,9 +358,19 @@ fn windows_options_are_routed_and_checked_before_any_download() {
     std::fs::write(&iso, vec![0; 64 * 1024]).unwrap();
     let iso = iso.to_str().unwrap();
     assert_eq!(code(&["create", "windows", "--iso", iso, "--json"]), expected);
+    // Options that a Windows machine can't have are `unsupported`, as those of a Mac are. What
+    // is of another command is an invalid argument.
+    for option in [&["--script", "docker"][..], &["--nested"]] {
+        let words = [&["create", "windows", "--iso", iso][..], option, &["--json"]].concat();
+        assert_eq!(code(&words), "unsupported");
+    }
     assert_eq!(
-        code(&["create", "windows", "--iso", iso, "--script", "docker", "--json"]),
-        expected
+        code(&["create", "windows", "--ipsw", iso, "--json"]),
+        if supported {
+            "invalid-argument"
+        } else {
+            "unsupported"
+        }
     );
     // Refused before the disc is looked at: without --language, a missing one is `io`.
     let missing = store.join("missing.iso");
