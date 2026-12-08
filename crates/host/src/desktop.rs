@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use proto::{Input, ScreenSize, buttons};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, ErrorCode, ExecOptions, Host, Result, client, keys};
+use crate::{Error, ErrorCode, ExecOptions, Host, Result, client, guest, keys};
 
 /// The most events one request carries, which keeps it well within a line of the protocol.
 const EVENTS_AT_ONCE: usize = 200;
@@ -330,6 +330,37 @@ impl Host {
     pub fn press_keys(&self, name: &str, chords: &[String]) -> Result<()> {
         let events = keys::chords(chords)?;
         self.input(name, &events).map(drop)
+    }
+
+    /// Runs one of the agent's desktop jobs ([`Job::Elements`], [`Job::Act`], [`Job::Trust`]) and
+    /// returns what it printed: a document of [`proto::desktop`] for the first and the last.
+    pub fn desktop_job(&self, name: &str, job: &proto::agent::Job) -> Result<Vec<u8>> {
+        let directory = self.store().find(name)?;
+        let (stream, _) = guest::start(&directory, job).map_err(|error| match error.code {
+            // An agent that this program would have replaced, had it been able to.
+            ErrorCode::Protocol if error.message.contains("doesn't know this job") => Error::new(
+                ErrorCode::Unsupported,
+                "The guest's agent is older than this program and couldn't be replaced, so it can't read the desktop. Stop the machine and start it again to update it.",
+            ),
+            _ => error,
+        })?;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let ended = proto::agent::run_job(&stream, None, &mut output, &mut errors)?;
+        if let Some(error) = ended.error {
+            return Err(error);
+        }
+        if !ended.success() {
+            let said = String::from_utf8_lossy(&errors).trim().to_string();
+            return Err(Error::new(
+                ErrorCode::Guest,
+                if said.is_empty() {
+                    "The guest couldn't do it, and said nothing about why.".to_string()
+                } else {
+                    said
+                },
+            ));
+        }
+        Ok(output)
     }
 
     /// Waits until the screen has stopped changing, for `timeout` at most. Says whether it did.
