@@ -102,7 +102,12 @@ fn ask(user: &str, request: &serde_json::Value) -> Result<Vec<u8>, Error> {
     let said = String::from_utf8_lossy(&errors);
     let said = said.trim();
     Err(Error::new(
-        ErrorCode::Guest,
+        // 4 is the reader's word for a part that doesn't take it this way.
+        if status.code() == Some(4) {
+            ErrorCode::Unsupported
+        } else {
+            ErrorCode::Guest
+        },
         if said.is_empty() {
             "The guest's desktop couldn't be read, and said nothing about why.".to_string()
         } else {

@@ -670,8 +670,10 @@ fn set(found: &Found, text: &str) -> Result<(), Error> {
         };
     }
     if !element.is_settable("AXValue") && !element.is_settable("AXSelectedText") {
-        return Err(found.failed(
-            "doesn't take text this way. If it is a text field, give it the keyboard with focus, and type.",
+        // What the host answers by typing it, as a person would.
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            format!("{} doesn't take text this way.", found.what()),
         ));
     }
     // What a secret field says of itself is dots.

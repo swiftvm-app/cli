@@ -192,7 +192,16 @@ pub fn act(request: &Act) -> Result<(), Error> {
     if let Some(text) = &request.text {
         environment.insert("SVM_TEXT".to_string(), text.clone());
     }
-    run_program(&request.user, "act", &environment, ACT).map(|_| ())
+    run_program(&request.user, "act", &environment, ACT)
+        .map(|_| ())
+        .map_err(|error| {
+            // What the reader says of a part that has no value to set: the host types it instead.
+            if error.message.contains("It doesn't take text this way") {
+                Error::new(ErrorCode::Unsupported, error.message)
+            } else {
+                error
+            }
+        })
 }
 
 pub fn trust(_request: &Trust) -> Result<Vec<u8>, Error> {

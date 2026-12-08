@@ -18,7 +18,7 @@ use crate::elements::{
     Entry, Found, Located, Look, LookOptions, OcrLine, Reading, Rect, Scope, Screen, Source, Target, Wait,
     Waited,
 };
-use crate::{Button, Direction, Error, ErrorCode, Host, Picture, Result, ocr};
+use crate::{Button, Direction, Error, ErrorCode, GuestOs, Host, Picture, Result, ocr};
 
 /// A screen that was worked this recently may still be moving, and is waited for before it is read.
 const RECENTLY: Duration = Duration::from_secs(3);
@@ -351,22 +351,75 @@ impl Session<'_> {
         Ok(Acted::of(&located))
     }
 
-    /// Replaces what the field `target` is holds with `text`.
+    /// Replaces what the field `target` is holds with `text`: through the guest's accessibility
+    /// where the field takes a value, and as a person would where it doesn't, by giving it the
+    /// keyboard, selecting what is in it and typing over that. Either way, it reads the field
+    /// again, and says if it doesn't hold what was asked for.
     pub fn set(&mut self, target: &Target, text: &str) -> Result<Acted> {
         let located = self.locate(target)?;
-        let Some(key) = located.entry.as_ref().and_then(|entry| entry.key.clone()) else {
+        let Some(entry) = located.entry.as_ref() else {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 "That was read off the screen's pixels, and nothing in the guest tells what it is, so there is no field to set: click on it and type instead.",
             ));
         };
-        self.link.job(Job::Act(Act {
+        let Some(key) = entry.key.clone() else {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "That was read off the screen's pixels, and nothing in the guest tells what it is, so there is no field to set: click on it and type instead.",
+            ));
+        };
+        let had_value = entry.value.is_some();
+        match self.link.job(Job::Act(Act {
             user: self.link.user.clone(),
             key,
             action: Do::Set,
             text: Some(text.to_string()),
-        }))?;
+        })) {
+            Ok(_) => {
+                self.acted();
+                return Ok(Acted::of(&located));
+            }
+            // It doesn't take a value that way: a person would type it.
+            Err(error) if error.code == ErrorCode::Unsupported && located.place.is_some() => {}
+            Err(error) => return Err(error),
+        }
+        self.focus(target)?;
+        let chord = match self.link.host.machine(&self.link.name)?.os {
+            GuestOs::Macos => "cmd+a",
+            _ => "ctrl+a",
+        };
+        self.link.host.press_keys(&self.link.name, &[chord.to_string()])?;
+        if text.is_empty() {
+            self.link
+                .host
+                .press_keys(&self.link.name, &["Delete".to_string()])?;
+        } else {
+            self.link.host.type_text(&self.link.name, text)?;
+        }
         self.acted();
+        // Confirmed by reading it again, where it says what it holds.
+        if let Some(number) = located.number
+            && text.chars().count() < 150
+        {
+            std::thread::sleep(Duration::from_millis(400));
+            let again = self.locate(&Target::Number(number))?;
+            if let Some(entry) = again.entry.as_ref()
+                && (had_value || entry.states.iter().any(|state| state == "editable"))
+            {
+                let held = entry.value.clone().unwrap_or_default();
+                let same = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+                if same(&held) != same(text) {
+                    return Err(Error::new(
+                        ErrorCode::Guest,
+                        format!(
+                            "The field was typed into, and holds “{}” instead of what was asked for.",
+                            crate::elements::shown_line(&held, 60)
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(Acted::of(&located))
     }
 

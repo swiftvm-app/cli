@@ -16,9 +16,13 @@ PRESSES = ("click", "press", "activate", "toggle", "jump", "open")
 BACKDROPS = ("gjs", "xfdesktop", "desktop")
 
 
-def fail(message):
+def fail(message, status=1):
     sys.stderr.write(message + "\n")
-    sys.exit(1)
+    sys.exit(status)
+
+
+# The status that says it can't be done this way, which the host does as a person would.
+UNSUPPORTED = 4
 
 
 try:
@@ -238,7 +242,7 @@ class Reader:
                 fail("There is no text to set.")
             editable = node.get_editable_text_iface()
             if editable is None:
-                fail("%s doesn't take text this way. If it is a text field, give it the keyboard and type." % what)
+                fail("%s doesn't take text this way." % what, UNSUPPORTED)
             component = node.get_component_iface()
             if component is not None:
                 try:
