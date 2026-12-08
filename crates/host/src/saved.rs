@@ -232,6 +232,18 @@ pub(crate) fn write_variables(store: &Store, name: &str, source: &Path) -> Resul
     layers::sync_folder(&folder)
 }
 
+/// Writes the note of a Windows image with the firmware's variables at `variables`, or of
+/// another with none: the variables first, and not left when the note can't be written. Called
+/// with the store's lock held.
+pub(crate) fn publish(store: &Store, image: &SavedImage, variables: Option<&Path>) -> Result<()> {
+    if let Some(source) = variables {
+        write_variables(store, &image.name, source)?;
+    }
+    write(store, image).inspect_err(|_| {
+        _ = std::fs::remove_file(self::variables(store, &image.name));
+    })
+}
+
 /// Removes the image's note, and what is beside it. Called with the store's lock held.
 pub(crate) fn remove(store: &Store, name: &str) -> Result<()> {
     let note = path(store, name);
@@ -259,10 +271,11 @@ pub(crate) fn rename(store: &Store, image: &SavedImage, name: &str) -> Result<()
         };
         // The firmware's variables first: a note without them is an image that can't be used.
         if variables(store, &image.name).is_file() {
-            let from = variables(store, &image.name);
-            std::fs::copy(&from, variables(store, name)).at("copy", &from)?;
+            write_variables(store, name, &variables(store, &image.name))?;
         }
-        write(store, &renamed)?;
+        write(store, &renamed).inspect_err(|_| {
+            _ = std::fs::remove_file(variables(store, name));
+        })?;
         remove(store, &image.name)?;
     }
     for built in built_on(store, &image.name) {
@@ -383,6 +396,25 @@ mod tests {
             key: None,
             created: 1,
         }
+    }
+
+    #[test]
+    fn variables_are_not_left_without_their_note() {
+        let store = store("variables");
+        let source = directory(&store).join("source.fd");
+        std::fs::create_dir_all(directory(&store)).unwrap();
+        std::fs::write(&source, b"variables").unwrap();
+        publish(&store, &image("win"), Some(&source)).unwrap();
+        assert_eq!(std::fs::read(variables(&store, "win")).unwrap(), b"variables");
+        // A note that can't be written takes the variables with it.
+        std::fs::create_dir(path(&store, "bad")).unwrap();
+        publish(&store, &image("bad"), Some(&source)).unwrap_err();
+        assert!(!variables(&store, "bad").exists());
+        // Renaming keeps them whole.
+        rename(&store, &image("win"), "site").unwrap();
+        assert_eq!(std::fs::read(variables(&store, "site")).unwrap(), b"variables");
+        assert!(!variables(&store, "win").exists());
+        std::fs::remove_dir_all(store.root()).unwrap();
     }
 
     #[test]

@@ -150,6 +150,13 @@ impl Host {
             self.minimum(&Source::Saved(known))
                 .check(&image.name, cpus, memory, disk_size)?;
         }
+        if saved.is_none() && options.ipsw.is_none() {
+            // The newest restore image that is cached is what `images` shows for "macos", and what
+            // an installation without --ipsw starts from: less is refused before anything is
+            // downloaded. A newer one from Apple may need more, which the installation says.
+            self.minimum(&Source::Macos)
+                .check("macos", cpus, memory, disk_size)?;
+        }
         engine::mac_validate_resources(cpus, memory)?;
         if disk_size == 0 || !disk_size.is_multiple_of(512) || disk_size > i64::MAX as u64 {
             return Err(invalid(

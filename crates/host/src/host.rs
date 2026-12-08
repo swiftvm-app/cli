@@ -387,6 +387,22 @@ fn check_snapshot_name(name: &str) -> Result<()> {
     })
 }
 
+/// Refuses firmware variables in an archive whose header says that they are more than
+/// [`MOST_VARIABLES`], or not `expected` when that is known, instead of keeping part of them.
+fn check_variables_size(size: u64, expected: Option<u64>) -> std::result::Result<(), String> {
+    if size == 0 || size > MOST_VARIABLES {
+        return Err(format!(
+            "its firmware variables are {size} bytes, which is not a size that any firmware has"
+        ));
+    }
+    match expected {
+        Some(expected) if size != expected => Err(format!(
+            "its firmware variables are {size} bytes, and QEMU's are {expected}"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Adds a file of `length` bytes that `data` holds to a tar archive, as `name`.
 fn append(
     builder: &mut tar::Builder<impl Write>,
@@ -1291,7 +1307,7 @@ impl Host {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     format!(
-                        "\"{name}\" is built on {layers} layers already, which is as many as a disk takes. Delete a snapshot, or save it as an image without --on-top and make a new machine of that."
+                        "\"{name}\" is built on {layers} layers already, which is as many as a disk takes. Revert to an earlier snapshot, or save it as an image without --on-top and make a new machine of that."
                     ),
                 ));
             }
@@ -1468,11 +1484,13 @@ impl Host {
         };
         let result = (|| {
             if note.os == GuestOs::Macos {
+                let _changing = self.store.lock()?;
+                saved::check_new_name(&self.store, image)?;
+                // Under the lock: an image that is deleted or renamed meanwhile is the one that
+                // the note names, or none.
                 if on_top {
                     note.base = self.saved_on_top_of(&held.config, &[])?;
                 }
-                let _changing = self.store.lock()?;
-                saved::check_new_name(&self.store, image)?;
                 // An older machine installed directly from an IPSW had its allocation checked
                 // by Apple's installer. An older copy may never have been validated.
                 note.mac_requirements = mac_storage::MacRequirements::read(&held.directory)?.or_else(|| {
@@ -1493,9 +1511,14 @@ impl Host {
                     ),
                 ));
             }
+            let chain = if on_top {
+                layers::chain(&self.store, &held.top)?
+            } else {
+                Vec::new()
+            };
             let (hash, partial) = if on_top {
-                let chain = layers::chain(&self.store, &held.top)?;
-                note.base = self.saved_on_top_of(&held.config, &chain)?;
+                // Checked now, for the depth: the note takes it again under the lock.
+                self.saved_on_top_of(&held.config, &chain)?;
                 if chain.len() + 1 > layers::MOST_IN_AN_IMAGE {
                     return Err(Error::new(
                         ErrorCode::InvalidArgument,
@@ -1516,17 +1539,21 @@ impl Host {
             let published = (|| {
                 let _changing = self.store.lock()?;
                 saved::check_new_name(&self.store, image)?;
+                // Again, under the lock: what the image stands on may have been deleted or
+                // renamed since, and the note must name an image that is there.
+                if on_top {
+                    note.base = self.saved_on_top_of(&held.config, &chain)?;
+                }
                 note.layer = match (hash, &partial) {
                     (Some(hash), _) => disk::layer::to_hex(&hash),
                     (None, Some(partial)) => disk::layer::to_hex(&layers::publish(&self.store, partial)?),
                     (None, None) => unreachable!("an image is made either way"),
                 };
-                if note.os == GuestOs::Windows {
-                    saved::write_variables(&self.store, image, &variables)?;
-                }
-                saved::write(&self.store, &note).inspect_err(|_| {
-                    _ = std::fs::remove_file(saved::variables(&self.store, image));
-                })
+                saved::publish(
+                    &self.store,
+                    &note,
+                    (note.os == GuestOs::Windows).then_some(&variables),
+                )
             })();
             if published.is_err()
                 && let Some(partial) = partial
@@ -1611,35 +1638,39 @@ impl Host {
             let _changing = self.store.lock()?;
             let found = self.own_image(image)?;
             let built = saved::dependents(&self.store, &found);
-            if !built.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::InUse,
-                    if let [only] = built.as_slice() {
-                        format!(
-                            "The image \"{image}\" is in use by the image {only}, which is built on it. Delete it first."
-                        )
-                    } else {
-                        format!(
-                            "The image \"{image}\" is in use by the images {}, which are built on it. Delete them first.",
-                            built.join(", ")
-                        )
-                    },
-                ));
-            }
-            if found.os == GuestOs::Macos {
-                // Copies own all of their boot files, including cloned blocks on APFS.
-                return mac_storage::remove_image(&self.store, image);
-            }
-            let hash = found.hash()?;
-            let machines = layers::dependents(&self.store, &hash);
-            if !machines.is_empty() {
+            // A Mac's copies own their boot files, including cloned blocks on APFS.
+            let machines = if found.os == GuestOs::Macos {
+                Vec::new()
+            } else {
+                layers::dependents(&self.store, &found.hash()?)
+            };
+            if !built.is_empty() || !machines.is_empty() {
+                let mut users = Vec::new();
+                match built.as_slice() {
+                    [] => {}
+                    [only] => users.push(format!("the image {only}")),
+                    several => users.push(format!("the images {}", several.join(", "))),
+                }
+                match machines.as_slice() {
+                    [] => {}
+                    [only] => users.push(format!("the machine {only}")),
+                    several => users.push(format!("the machines {}", several.join(", "))),
+                }
                 return Err(Error::new(
                     ErrorCode::InUse,
                     format!(
-                        "The image \"{image}\" is in use by {}. Delete them first.",
-                        machines.join(", ")
+                        "The image \"{image}\" is in use by {}. Delete {} first.",
+                        users.join(" and "),
+                        if built.len() + machines.len() == 1 {
+                            "it"
+                        } else {
+                            "them"
+                        }
                     ),
                 ));
+            }
+            if found.os == GuestOs::Macos {
+                return mac_storage::remove_image(&self.store, image);
             }
             saved::remove(&self.store, image)?;
         }
@@ -1828,10 +1859,17 @@ impl Host {
             drop(layer);
             if note.os == GuestOs::Windows {
                 let mut variables = next(EXPORTED_VARIABLES)?;
+                // The size that the header says, before any of it is read: what QEMU would take
+                // for its variables, which is the size of the blank ones that it comes with.
+                let expected = crate::engine::tools::find_qemu(&self.cache)
+                    .ok()
+                    .and_then(|qemu| std::fs::metadata(qemu.variables).ok())
+                    .map(|metadata| metadata.len());
+                check_variables_size(variables.header().size().at("read", file)?, expected)
+                    .map_err(|why| not_an_image(&why))?;
                 let mut output =
                     std::fs::File::create(&partial_variables).at("create", &partial_variables)?;
-                std::io::copy(&mut (&mut variables).take(MOST_VARIABLES), &mut output)
-                    .at("write", &partial_variables)?;
+                std::io::copy(&mut variables, &mut output).at("write", &partial_variables)?;
             }
             let header = disk::Header::read(&partial).map_err(|error| not_an_image(&error.to_string()))?;
             if !header.sealed || header.parent.is_some() {
@@ -1853,10 +1891,8 @@ impl Host {
             let _changing = self.store.lock()?;
             saved::check_new_name(&self.store, &name)?;
             let hash = layers::publish(&self.store, &partial)?;
-            if note.os == GuestOs::Windows {
-                saved::write_variables(&self.store, &name, &partial_variables)?;
-            }
-            saved::write(
+            let windows = note.os == GuestOs::Windows;
+            saved::publish(
                 &self.store,
                 &SavedImage {
                     name: name.clone(),
@@ -1866,6 +1902,7 @@ impl Host {
                     base: None,
                     ..note
                 },
+                windows.then_some(partial_variables.as_path()),
             )
         })();
         _ = std::fs::remove_file(&partial_variables);
@@ -2590,7 +2627,13 @@ mod tests {
         // Neither an image that others are built on, nor one under them, can go.
         let in_use = host.delete_image("dev").unwrap_err();
         assert_eq!(in_use.code, ErrorCode::InUse);
-        assert!(in_use.message.contains("web"), "{}", in_use.message);
+        // Both are named: the image that stands on it, and the machine that was made from it.
+        assert!(
+            in_use.message.contains("the images more, web"),
+            "{}",
+            in_use.message
+        );
+        assert!(in_use.message.contains("the machines c, d"), "{}", in_use.message);
         assert_eq!(host.delete_image("web").unwrap_err().code, ErrorCode::InUse);
         host.delete("c", false).unwrap();
         host.delete("d", false).unwrap();
@@ -2613,6 +2656,40 @@ mod tests {
         // Only the layer that m is built on is left.
         assert_eq!(sealed_layers(&host), 1);
         std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn the_base_of_an_image_is_one_that_is_there_when_it_is_written() {
+        let host = host("on-top-base");
+        host.save_image("m", "dev", false, false, &mut |_| {}).unwrap();
+        host.create(options("dev", "c"), &mut |_| {}).unwrap();
+        let config = Config::load(&host.store.find("c").unwrap()).unwrap();
+        let chain = layers::chain(&host.store, &host.store.find("c").unwrap().join(DISK_FILE)).unwrap();
+        // Worked out while the image is there, it is the image.
+        assert_eq!(
+            host.saved_on_top_of(&config, &chain).unwrap().as_deref(),
+            Some("dev")
+        );
+        // Worked out again after it went, as a save does under the lock, it names no image.
+        saved::remove(&host.store, "dev").unwrap();
+        assert_eq!(host.saved_on_top_of(&config, &chain).unwrap(), None);
+        // A Mac goes by the image that it was made from, which is none when that is gone too.
+        let mut mac = config.clone();
+        mac.os = GuestOs::Macos;
+        assert_eq!(host.saved_on_top_of(&mac, &[]).unwrap(), None);
+        std::fs::remove_dir_all(host.store.root()).unwrap();
+    }
+
+    #[test]
+    fn imported_firmware_variables_have_the_size_that_firmware_has() {
+        let two = 64 << 20;
+        assert!(check_variables_size(two, Some(two)).is_ok());
+        assert!(check_variables_size(two, None).is_ok());
+        // More than any firmware has, nothing, and not QEMU's: refused, not cut short.
+        assert!(check_variables_size(MOST_VARIABLES + 1, None).is_err());
+        assert!(check_variables_size(0, None).is_err());
+        let wrong = check_variables_size(two / 2, Some(two)).unwrap_err();
+        assert!(wrong.contains("QEMU's are 67108864"), "{wrong}");
     }
 
     #[test]
@@ -2863,6 +2940,44 @@ mod tests {
         );
         host.delete_image("win-4").unwrap();
         assert!(!saved::variables(&host.store, "win-4").exists());
+
+        // An archive whose variables are not a size that firmware has is refused, not cut short,
+        // and nothing of it is left.
+        let tampered = |length: u64| {
+            let mut entries = Vec::new();
+            let mut archive = tar::Archive::new(std::fs::File::open(&file).unwrap());
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().to_string_lossy().into_owned();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == EXPORTED_VARIABLES {
+                    data.resize(length as usize, 7);
+                }
+                entries.push((name, data));
+            }
+            let changed = host.store.root().join(format!("changed-{length}.image"));
+            let mut builder = tar::Builder::new(std::fs::File::create(&changed).unwrap());
+            for (name, data) in entries {
+                append(&mut builder, &name, data.len() as u64, 0, &mut data.as_slice()).unwrap();
+            }
+            builder.finish().unwrap();
+            changed
+        };
+        for length in [0, MOST_VARIABLES + 1] {
+            let changed = tampered(length);
+            let refused = host
+                .import_image(&changed, Some("win-5"), &mut |_| {})
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Image, "{length}");
+            assert!(
+                refused.message.contains("firmware variables"),
+                "{}",
+                refused.message
+            );
+            assert!(!saved::variables(&host.store, "win-5").exists());
+            assert!(host.own_image("win-5").is_err());
+        }
         host.delete_image("win-3").unwrap();
         assert!(!saved::variables(&host.store, "win-3").exists());
         std::fs::remove_dir_all(host.store.root()).unwrap();
