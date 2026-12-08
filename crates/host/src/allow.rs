@@ -30,18 +30,22 @@ const ROUNDS: usize = 4;
 /// Where to click to turn the switch of the line `line` in the window `window`, in points: at
 /// the line's height, at the end of the list. `None` if the geometry can't be used.
 pub fn switch_place(line: Rect, window: Rect) -> Option<(f64, f64)> {
-    let contained = window.width > 0
-        && window.height > 0
-        && line.x >= window.x
-        && line.y >= window.y
-        && line.x + line.width <= window.x + window.width
-        && line.y + line.height <= window.y + window.height;
-    if !contained {
+    if !inside(line, window) {
         return None;
     }
     let x = (window.x + window.width) as f64 - SWITCH_INSET;
     let y = line.y as f64 + line.height as f64 / 2.0;
     (x > window.x as f64).then_some((x, y))
+}
+
+/// Whether a line of text lies within a window.
+fn inside(line: Rect, window: Rect) -> bool {
+    window.width > 0
+        && window.height > 0
+        && line.x >= window.x
+        && line.y >= window.y
+        && line.x + line.width <= window.x + window.width
+        && line.y + line.height <= window.y + window.height
 }
 
 fn rect(frame: [i64; 4]) -> Rect {
@@ -105,7 +109,25 @@ impl Host {
         // An agent from before it said who is logged in answers for the one it can ask.
         let nobody = |state: &Trusted| !state.logged_in && !state.session;
         if nobody(&state) {
-            // The login window is what is on the screen, and where the password goes.
+            // The password is typed at the login window and nowhere else: the agent says that it
+            // is what is in front, and one that doesn't say is too old to be told where it goes.
+            if state.login_window.is_none() {
+                return Err(failed(
+                    "The agent in the guest is too old to say whether the login window is what is on the screen, so no password was typed. Update the tools in it (restart the machine after updating svm) and try again.",
+                ));
+            }
+            if state.login_window != Some(true) {
+                state = wait_for(&session, Duration::from_secs(20), |state| {
+                    state.login_window == Some(true) || !nobody(state)
+                })?;
+            }
+            if nobody(&state) && state.login_window != Some(true) {
+                return Err(failed(
+                    "Nobody is logged in at the guest's screen, but the login window isn't what is in front of it, so no password was typed. See to what lies over it and try again.",
+                ));
+            }
+        }
+        if nobody(&state) {
             say("Signing in");
             self.type_text(name, password)?;
             self.press_keys(name, &["Return".to_string()])?;
@@ -150,6 +172,25 @@ impl Host {
         )))
     }
 
+    /// Whether what is in front is a question for the password. The system's own program for it is
+    /// known by its name. A smaller window of the settings, in front of theirs, is one only if
+    /// it says so: what it shows is read off the screen, and has the word.
+    fn asks(&self, name: &str, state: &Trusted) -> Result<bool> {
+        if state.sheet {
+            return Ok(true);
+        }
+        let Some(frame) = state.question else {
+            return Ok(false);
+        };
+        let window = rect(frame);
+        let picture = self.screenshot(name)?;
+        Ok(ocr::lines(&picture).is_some_and(|lines| {
+            lines
+                .iter()
+                .any(|line| line.text.to_lowercase().contains("password") && inside(line.frame, window))
+        }))
+    }
+
     /// Turns on the switch of the agent in the list that System Settings shows, and gives the
     /// password where it is asked for.
     fn turn_on(&self, name: &str, session: &Session<'_>, password: &str, shown: Trusted) -> Result<()> {
@@ -163,7 +204,7 @@ impl Host {
         } else {
             shown
         };
-        if !state.sheet {
+        if !self.asks(name, &state)? {
             let deadline = Instant::now() + Duration::from_secs(15);
             let place = loop {
                 if let Some(frame) = state.settings {
@@ -194,17 +235,17 @@ impl Host {
             };
             self.click(name, place.0, place.1, Button::Left, 1)?;
             state = wait_for(session, Duration::from_secs(4), |state| {
-                (state.accessibility) || state.sheet
+                state.accessibility || state.sheet || state.question.is_some()
             })?;
         }
-        if state.sheet && !state.accessibility {
+        if !state.accessibility && self.asks(name, &state)? {
             // The question is there before it listens: what is typed while it still slides into
             // place is lost, and the rest goes to the settings' sidebar instead.
             std::thread::sleep(Duration::from_secs(3));
             // The password goes to the question and to nothing else: it is asked again that
             // the question is what is in front, which is the agent's to say.
             let now = wait_for(session, Duration::from_secs(5), |_| true)?;
-            if !now.sheet {
+            if !self.asks(name, &now)? {
                 if now.accessibility {
                     return Ok(());
                 }
@@ -214,8 +255,10 @@ impl Host {
             }
             self.type_text(name, password)?;
             self.press_keys(name, &["Return".to_string()])?;
-            let after = wait_for(session, Duration::from_secs(15), |state| !state.sheet)?;
-            if after.sheet {
+            let after = wait_for(session, Duration::from_secs(15), |state| {
+                !state.sheet && state.question.is_none()
+            })?;
+            if after.sheet || after.question.is_some() {
                 // Still asking: it shook its head.
                 _ = self.press_keys(name, &["Escape".to_string()]);
                 return Err(failed(format!(
@@ -248,7 +291,7 @@ impl Host {
         // The file is made readable by nobody but its owner from the first byte, and what goes
         // into it comes in on the standard input, not on any list of programs and arguments.
         let script = format!(
-            "umask 077 && xxd -r -p > /etc/kcpassword && chown root:wheel /etc/kcpassword && defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser '{}'",
+            "umask 077 && xxd -r -p > /etc/kcpassword && chown root:wheel /etc/kcpassword && chmod 600 /etc/kcpassword && defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser '{}'",
             user.replace('\'', "")
         );
         let options = crate::ExecOptions {
@@ -277,6 +320,15 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_inside_a_window_only_if_all_of_it_is() {
+        let window = Rect::new(100, 100, 200, 100);
+        assert!(inside(Rect::new(110, 110, 50, 12), window));
+        assert!(!inside(Rect::new(90, 110, 50, 12), window));
+        assert!(!inside(Rect::new(280, 110, 50, 12), window));
+        assert!(!inside(Rect::new(110, 110, 50, 12), Rect::new(100, 100, 0, 0)));
+    }
 
     #[test]
     fn the_password_for_signing_in_is_kept_the_way_macos_keeps_it() {
