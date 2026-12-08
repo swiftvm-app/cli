@@ -785,7 +785,13 @@ impl<'a> Run<'a> {
             Step::Plain { command, words } => {
                 // A Mac opens no menu for a Return, which a person means by it where a pop-up
                 // button or a menu bar item has the keyboard: its agent opens it.
-                if command == "key" && is_return(words) && self.session()?.show_menu()? {
+                if command == "key"
+                    && is_return(words)
+                    && self
+                        .session()
+                        .and_then(|session| session.show_menu())
+                        .unwrap_or(false)
+                {
                     self.say("Opened the menu of what has the keyboard.");
                     return Ok(json!({ "pressed": words, "opened": "menu" }));
                 }
@@ -794,8 +800,11 @@ impl<'a> Run<'a> {
                 let done = desktop::run(command, &all, self.json)?;
                 // What was typed or pressed or opened shows on the screen a moment later, which
                 // a look that follows in the chain waits for.
-                if command != "screenshot" {
-                    self.session()?.acted();
+                // A step that ran isn't failed by a session that can't be opened to say so.
+                if command != "screenshot"
+                    && let Ok(session) = self.session()
+                {
+                    session.acted();
                 }
                 Ok(done.result)
             }
