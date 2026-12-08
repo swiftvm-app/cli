@@ -118,6 +118,7 @@ struct Key {
     /// What it is called to QEMU.
     qcode: &'static str,
     /// Its number on a Mac, which is what the Mac's guest goes by.
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
     mac: u16,
 }
 
@@ -523,6 +524,7 @@ pub(crate) fn qcode(keysym: u32) -> Option<&'static str> {
 }
 
 /// The number that a Mac gives the key that types `keysym`.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub(crate) fn mac_key(keysym: u32) -> Option<u16> {
     find(keysym).map(|(key, _)| key.mac)
 }
