@@ -1,0 +1,235 @@
+#!/bin/bash
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+ROOT=$HERE
+while [ ! -f "$ROOT/.svm/config" ] && [ "$ROOT" != / ]; do
+    ROOT=$(dirname "$ROOT")
+done
+[ -f "$ROOT/.svm/config" ] || { echo "vm: there is no .svm/config in $HERE or above it. Run svm-vms init." >&2; exit 1; }
+SELF=$HERE/$(basename "$0")
+SELF=${SELF#"$ROOT"/}
+export SVM_VMS_PROJECT=$ROOT
+CONFIG=$ROOT/.svm/config
+DEV_OS=linux
+TEST_OSES=linux
+OPTIONS_linux=''
+OPTIONS_macos=''
+OPTIONS_windows=''
+. "$CONFIG"
+
+SVM_VMS=${SVM_VMS:-}
+if [ -z "$SVM_VMS" ]; then
+    for candidate in "$(command -v svm-vms || true)" \
+        "$ROOT/.claude/skills/svm/scripts/svm-vms" "$ROOT/.agents/skills/svm/scripts/svm-vms" \
+        "$HOME/.claude/skills/svm/scripts/svm-vms" "$HOME/.agents/skills/svm/scripts/svm-vms" \
+        "$HOME/.codex/skills/svm/scripts/svm-vms"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            SVM_VMS=$candidate
+            break
+        fi
+    done
+fi
+[ -n "$SVM_VMS" ] || { echo "vm: the svm skill isn't installed. Install it, or set SVM_VMS to its scripts/svm-vms." >&2; exit 1; }
+SHARE=$(basename "$ROOT" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9._-]/-/g')
+
+usage() {
+    cat << END
+Usage: $SELF <command>
+
+Every OS gets one machine of this project, made from its image and kept, so
+that build caches last. Stop it when work pauses: a running Mac holds one of
+the two Mac slots of this computer.
+
+  image [os...]            Build this project's image for each OS (default: all
+                           in .svm/config) from .svm/provision. Delete the OS's
+                           machine first (destroy), as it stands on the old one.
+  up [os]                  Make the machine if missing, start it, wait for its
+                           desktop, and print its name.
+  down [os|--all]          Stop the machine, or all of them.
+  run [--os <os>] -- <cmd> Run a command in the repo folder in the machine.
+  test [os...] -- <cmd>    For each OS (default: TEST_OSES), start its machine
+                           and run <cmd> on this computer with VM, VM_OS and
+                           VM_REPO set, then stop it. --fresh: a new machine
+                           for each run, deleted after it.
+  shell [os]               Open a shell in the machine.
+  destroy [os|--all]       Delete the machine, and its build caches.
+  status                   What svm-vms knows about the computer's machines.
+
+Dev OS: $DEV_OS. Test OSes: $TEST_OSES.
+END
+}
+
+die() { echo "$SELF: $*" >&2; exit 1; }
+
+check_os() {
+    case ${1:-} in
+        linux | macos | windows) ;;
+        *) die "the OS is linux, macos or windows, not \"${1:-}\"." ;;
+    esac
+}
+
+machine_name() {
+    "$SVM_VMS" project | sed -n 's/^short name: //p' | {
+        read -r slug
+        case $1 in
+            windows) echo "windows-shared-$slug-dev" ;;
+            *) echo "$1-$slug-dev" ;;
+        esac
+    }
+}
+
+guest_repo() {
+    case $1 in
+        linux) echo "/mnt/shared/$SHARE" ;;
+        macos) echo "/Volumes/My Shared Files/$SHARE" ;;
+        windows) echo "Z:\\$SHARE" ;;
+    esac
+}
+
+options_for() {
+    eval "echo \"\${OPTIONS_$1:-}\""
+}
+
+state_of() {
+    local info
+    if info=$(svm info "$1" --json 2> /dev/null); then
+        printf '%s' "$info" | jq -r '.machine.state'
+    else
+        echo missing
+    fi
+}
+
+up() {
+    local os=$1 name
+    check_os "$os"
+    name=$("$SVM_VMS" new "$os" dev --keep -- --share "$ROOT" $(options_for "$os"))
+    "$SVM_VMS" start "$name" --desktop
+    echo "$name"
+}
+
+down() {
+    local os=$1 name
+    name=$(machine_name "$os")
+    if [ "$(state_of "$name")" = running ]; then
+        svm stop "$name" > /dev/null
+        echo "Stopped $name." >&2
+    fi
+}
+
+guest_exec() {
+    local os=$1 name=$2
+    shift 2
+    local repo
+    repo=$(guest_repo "$os")
+    case $os in
+        macos) svm exec "$name" --cwd "$repo" -- sh -c 'ulimit -n 65536 && exec "$@"' sh "$@" ;;
+        *) svm exec "$name" --cwd "$repo" -- "$@" ;;
+    esac
+}
+
+image() {
+    local os name provision guest_file status=0
+    for os in "$@"; do
+        check_os "$os"
+        provision=$(ls "$ROOT/.svm/provision/$os".* 2> /dev/null | head -n 1 || true)
+        [ -n "$provision" ] || die "no .svm/provision/$os.sh (or .ps1 for Windows)."
+        [ "$(state_of "$(machine_name "$os")")" = missing ] ||
+            die "the $os machine stands on the current image. Delete it first: $SELF destroy $os"
+        name=$("$SVM_VMS" new "$os" setup --fresh -- --share "$ROOT" $(options_for "$os"))
+        "$SVM_VMS" start "$name" --desktop
+        guest_file=provision-$(basename "$provision")
+        svm cp "$provision" "$name:$guest_file" > /dev/null
+        echo "==> Provisioning $os" >&2
+        case $os in
+            windows) guest_exec "$os" "$name" powershell -NoProfile -ExecutionPolicy Bypass -Command "& (Join-Path \$env:USERPROFILE '$guest_file'); exit \$LASTEXITCODE" || status=$? ;;
+            *) guest_exec "$os" "$name" sh -c 'sh "$HOME/$1" && rm -f "$HOME/$1"' sh "$guest_file" || status=$? ;;
+        esac
+        if [ $status -ne 0 ]; then
+            echo "vm: provisioning $os failed. The machine $name is kept for a look; delete it with svm-vms delete $name." >&2
+            return $status
+        fi
+        "$SVM_VMS" save "$name"
+    done
+}
+
+test_on() {
+    local fresh=$1 os=$2
+    shift 2
+    local name status=0 was=''
+    if [ -n "$fresh" ]; then
+        name=$("$SVM_VMS" new "$os" test -- --share "$ROOT" $(options_for "$os"))
+        "$SVM_VMS" start "$name" --desktop
+    else
+        was=$(state_of "$(machine_name "$os")")
+        name=$(up "$os")
+    fi
+    echo "==> $os: $name" >&2
+    VM=$name VM_OS=$os VM_REPO=$(guest_repo "$os") "$@" || status=$?
+    if [ -n "$fresh" ]; then
+        "$SVM_VMS" delete "$name"
+    elif [ "$was" != running ]; then
+        down "$os"
+    fi
+    return $status
+}
+
+command=${1:-help}
+[ $# -gt 0 ] && shift
+case $command in
+    image)
+        [ $# -gt 0 ] || set -- $(printf '%s\n' $DEV_OS $TEST_OSES | awk '!seen[$0]++')
+        image "$@"
+        ;;
+    up) up "${1:-$DEV_OS}" ;;
+    down)
+        if [ "${1:-}" = --all ]; then
+            for os in linux macos windows; do down "$os"; done
+        else
+            down "${1:-$DEV_OS}"
+        fi
+        ;;
+    run)
+        os=$DEV_OS
+        if [ "${1:-}" = --os ]; then os=$2; shift 2; fi
+        [ "${1:-}" = -- ] && shift
+        [ $# -gt 0 ] || die "run needs a command after --."
+        name=$(up "$os")
+        guest_exec "$os" "$name" "$@"
+        ;;
+    test)
+        fresh=''
+        oses=''
+        while [ $# -gt 0 ] && [ "$1" != -- ]; do
+            case $1 in
+                --fresh) fresh=1 ;;
+                *) check_os "$1"; oses="$oses $1" ;;
+            esac
+            shift
+        done
+        [ "${1:-}" = -- ] && shift
+        [ $# -gt 0 ] || die "test needs a command after --, which runs on this computer with \$VM set."
+        failed=''
+        for os in ${oses:-$TEST_OSES}; do
+            test_on "$fresh" "$os" "$@" || failed="$failed $os"
+        done
+        [ -z "$failed" ] || die "failed on:$failed"
+        ;;
+    shell)
+        name=$(up "${1:-$DEV_OS}")
+        svm ssh "$name"
+        ;;
+    destroy)
+        if [ "${1:-}" = --all ]; then
+            for os in linux macos windows; do
+                name=$(machine_name "$os")
+                [ "$(state_of "$name")" = missing ] || "$SVM_VMS" delete "$name"
+            done
+        else
+            "$SVM_VMS" delete "$(machine_name "${1:-$DEV_OS}")"
+        fi
+        ;;
+    status) "$SVM_VMS" status ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

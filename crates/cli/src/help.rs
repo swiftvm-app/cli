@@ -234,6 +234,11 @@ const GROUPS: &[(&str, &[Entry])] = &[
                 "Serve the Model Context Protocol over standard input and output.",
             ),
             (
+                "skill",
+                "<action> [options]",
+                "Install the agent skill that comes with this program. Agents that follow it make every project's machines from one shared base image per system, add only what a project needs on top, and delete machines when they are done, so that disk and the two Mac slots stay free.",
+            ),
+            (
                 "version",
                 "",
                 "Print the installed version. With --json, include the API version.",
@@ -280,6 +285,11 @@ fn actions(command: &str) -> &'static [Entry] {
                 "Check every layer of a stopped machine or a .layer file. Exit status 1 means the check found a problem.",
             ),
         ],
+        "skill" => &[(
+            "install",
+            "[options]",
+            "Write the skill where agents find it: for every project of this account, or with --project for the current repository, to commit with it. Installing again replaces the skill's files with this version's, and nothing else.",
+        )],
         _ => &[],
     }
 }
@@ -385,6 +395,16 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "image import" => &[("--name <name>", "Override the name stored in the exported image.")],
+        "skill install" => &[
+            (
+                "--project",
+                "Install into the git repository of the current folder rather than the home folder: the skill goes in .agents/skills, and .claude/skills links to it.",
+            ),
+            (
+                "--to <folder>",
+                "Write the skill to this folder alone, for an agent that looks elsewhere.",
+            ),
+        ],
         "look" => &[
             (
                 "--changes",
@@ -751,6 +771,37 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 ui,
                 "Example",
                 invocation(ui, "allow", "dev --password secret"),
+            ));
+        }
+        "skill" | "skill install" => {
+            sections.push(section(
+                ui,
+                "What the skill does",
+                [
+                    "Agents that follow it make machines only through its helper, scripts/svm-vms, and keep to these rules:",
+                    "- One base image per system for the whole account: base-linux (Ubuntu with an Xfce desktop, Docker and build tools), base-macos (Command Line Tools and Homebrew, signed in by itself, its screen open to the desktop commands) and base-windows (Git, signed in by itself). Each is built the first time a project needs it, after the agent asks: macOS and Windows take up to an hour and download their installers.",
+                    "- A project may save one image per system on top of a base, which holds only what the project added, and keep one machine per system for its build caches, stopped when idle.",
+                    "- Other machines are made for a task and deleted when it is done. A Mac waits for one of the two slots that macOS allows, and an agent never stops or deletes another project's machine.",
+                    "- No other installation of a system: no create from the catalog, no --script, --ipsw or --iso, and no image saved whole.",
+                    "- Asked to set a project up, the agent writes a VM script (scripts/vm, or another path), .svm/config and .svm/provision into it, to commit.",
+                    "Read SKILL.md in the installed folder for the whole of it.",
+                ]
+                .iter()
+                .map(|line| {
+                    let after = if line.starts_with("- ") { "    " } else { "  " };
+                    ui.wrap(line, "  ", after)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ));
+            sections.push(section(
+                ui,
+                "Example",
+                [
+                    invocation(ui, "skill install", ""),
+                    invocation(ui, "skill install", "--project"),
+                ]
+                .join("\n"),
             ));
         }
         "exec" => sections.push(section(ui, "Example", invocation(ui, "exec", "dev -- uname -a"))),

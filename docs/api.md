@@ -227,6 +227,7 @@ What the agent in a running guest reports:
 | `screenshot <machine> [<file>]` | `{"path": "<file>", "width": 1280, "height": 800, "scale": 1.0}`. The picture is in the screen's pixels. `scale` is how many of them make one point: places in every other command are in points, so a place in the picture divided by `scale` is one for them. With `-` as the file, the PNG goes to standard output and nothing else is printed; it is refused as a step of a chain, whose output it would mix with |
 | `look`, `click`, `move`, `drag`, `scroll`, `focus`, `set`, `until`, `type`, `key`, `open`, `allow` | See [The desktop](#the-desktop) |
 | `clipboard <machine> [<text>]` | `{"text": "..."}` |
+| `skill install [--project \| --to <folder>]` | `{"skill": {"path": "...", "link": "..." or null, "version": "0.8.0", "previous": "0.7.0" or null}}`. Writes the agent skill that comes with this program to `.agents/skills/svm` under the home folder, or the git repository of the current folder with `--project`, and links `.claude/skills/svm` to it; `--to` writes it to that folder alone. A skill or link of that name that is there is replaced, and `previous` says which version it was. Anything else there fails with `already-exists` |
 | `disk info <machine>` | `{"machine": "<machine>", "layers": [...]}`: each layer's `path`, `hash`, `sealed`, `capacity`, `file_bytes`, `used_by`, `contents` |
 | `disk check <machine>` | `{"layers": [{"path": "...", "problems": [...]}]}` |
 

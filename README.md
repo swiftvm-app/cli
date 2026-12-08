@@ -142,6 +142,17 @@ A Mac only lets a program read its screen once someone at it allows that in Syst
 
 A Windows machine's screen is read and worked from the host through QEMU's `screendump`, which a QEMU built without pixman lacks. `svm` downloads QEMU 11.1.4-2, which has it, and `scripts/build-qemu.sh` builds one the same way. A machine that is still running 11.1.4-1, or a `SVM_QEMU` without pixman, fails with a message that says so: stop and start the machine to take the new one, or point `SVM_QEMU` at a build with pixman. A new Windows machine signs its account in by itself (AutoLogon), which keeps the account's password in the guest, and in images saved from it, as the Mac does for its own sign-in. The tree is read by a small program that the agent compiles once, in the guest, and runs in the account's session.
 
+## Agent skill
+
+`svm` comes with a skill for coding agents ([skills/svm](skills/svm/README.md)). Agents that follow it make every project's machines from one shared base image per system, add only what a project needs on top, and delete machines when they are done, so that the disk holds one copy of each system and the two Mac slots stay free.
+
+```sh
+svm skill install             # for every project of this account
+svm skill install --project   # into this repository, to commit with it
+```
+
+Both write the skill to `.agents/skills/svm` and link `.claude/skills/svm` to it, in the home folder or the repository; `--to <folder>` writes it to another folder. Installing again after an upgrade replaces the skill's files with the new version's. Then ask the agent to "set up svm for this project", naming the systems to develop and test on.
+
 ## Release
 
 Run the Release workflow from the Actions tab, or:
