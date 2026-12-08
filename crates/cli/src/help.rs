@@ -234,6 +234,11 @@ const GROUPS: &[(&str, &[Entry])] = &[
                 "Serve the Model Context Protocol over standard input and output.",
             ),
             (
+                "skill",
+                "<action> [options]",
+                "Install the agent skill that comes with this program. Agents that follow it make every project's machines from one shared base image per system, add only what a project needs on top, and delete machines when they are done, so that disk and the two Mac slots stay free.",
+            ),
+            (
                 "version",
                 "",
                 "Print the installed version. With --json, include the API version.",
@@ -280,6 +285,11 @@ fn actions(command: &str) -> &'static [Entry] {
                 "Check every layer of a stopped machine or a .layer file. Exit status 1 means the check found a problem.",
             ),
         ],
+        "skill" => &[(
+            "install",
+            "[options]",
+            "Write the skill where agents find it: for every project of this account, or with --project for the current repository, to commit with it. Installing again replaces the skill's files with this version's, and nothing else.",
+        )],
         _ => &[],
     }
 }
@@ -385,6 +395,16 @@ fn options(topic: &str) -> &'static [(&'static str, &'static str)] {
             ),
         ],
         "image import" => &[("--name <name>", "Override the name stored in the exported image.")],
+        "skill install" => &[
+            (
+                "--project",
+                "Install into the git repository of the current folder rather than the home folder: the skill goes in .agents/skills, and .claude/skills links to it.",
+            ),
+            (
+                "--to <folder>",
+                "Write the skill to this folder alone, for an agent that looks elsewhere.",
+            ),
+        ],
         "look" => &[
             (
                 "--changes",

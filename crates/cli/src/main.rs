@@ -8,6 +8,7 @@ mod help;
 mod image;
 mod mcp;
 mod screen;
+mod skill;
 mod ui;
 mod watch;
 
@@ -548,6 +549,7 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             Ok(json!({ "allowed": name }))
         }
         "mcp" => return mcp::run(words),
+        "skill" => return skill::run(words, json),
         "watch" => return watch::run(words, json),
         _ => Err(invalid(format!(
             "{NAME} has no command \"{command}\". `{NAME} help` lists the commands."

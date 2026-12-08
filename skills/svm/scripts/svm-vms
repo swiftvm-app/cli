@@ -1,0 +1,720 @@
+#!/bin/bash
+# svm-vms: the one way projects on this computer make, use and remove svm machines.
+#
+# One base image per OS (base-linux, base-macos, base-windows), built once and shared. A project
+# may keep one image of its own per OS, saved on top of the base, so that it holds only what the
+# project added. Machines are made from those, used, and deleted.
+#
+# Run `svm-vms help` for the commands.
+
+set -euo pipefail
+
+STATE=${SVM_VMS_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/svm-vms}
+SKILL_DIR=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+if [ "$(uname -s)" = Darwin ]; then
+    SVM_HOME_DIR=${SVM_HOME:-$HOME/Library/Application Support/svm}
+    SVM_CACHE_DIR=${SVM_CACHE:-$HOME/Library/Caches/svm}
+else
+    SVM_HOME_DIR=${SVM_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/svm}
+    SVM_CACHE_DIR=${SVM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/svm}
+fi
+MAC_PASSWORD=${SVM_VMS_MAC_PASSWORD:-agent-vm}
+# Windows names the computer after the first 15 characters of the machine's name, and restarts a
+# new machine once to rename it when its image has another name. Every Windows machine starts
+# with these 15 characters, so that none needs that restart.
+WINDOWS_PREFIX=windows-shared
+MAC_SLOTS=2
+
+mkdir -p "$STATE/machines" "$STATE/locks"
+
+die() { echo "svm-vms: $*" >&2; exit 1; }
+say() { echo "==> $*" >&2; }
+
+usage() {
+    cat << 'END'
+Usage: svm-vms <command> [arguments]
+
+Machines (owned by the project of the current folder)
+  new <os> [purpose] [--fresh] [--keep] [-- <svm create options>]
+                      Make a stopped machine and print its name. <os> is linux,
+                      macos or windows. Made from the project's image when it has
+                      one, else from the base. --fresh: from the base anyway.
+                      --keep: a long-lived machine named <os>-<project>-<purpose>,
+                      which cleanup and gc leave; asking again gives the same one.
+  start <machine> [--timeout <seconds>] [--gui] [--desktop]
+                      Start and wait until the guest answers, and with --desktop
+                      until its account is at its desktop. A Mac waits for a free
+                      slot (2 per computer), up to the timeout (1800).
+  delete <machine>... Delete machines at once, running or not (also: rm).
+                      --force for a machine of another project.
+  cleanup [--images] [--all]
+                      Delete every machine of this project but the kept ones;
+                      --all those too, --images its images too.
+
+Project images
+  save <machine>      Save a machine made from the base as this project's image
+                      for its OS, on top of the base, replacing the old one. The
+                      machine is deleted.
+  image-rm <os>       Delete this project's image for <os>.
+
+Shared
+  status              Bases, Mac slots, machines and images, and disk use.
+  base <os> [--rebuild]
+                      Build the base image for <os> if it is missing. One build at
+                      a time per OS; others wait for it.
+  gc [--hours <n>] [--yes]
+                      List machines of any project that are stopped and older
+                      than n hours (24), or whose project folder is gone. --yes
+                      deletes them.
+  project             Print this project's folder, short name and image names.
+  init --dev <os> [--test "<os> ..."] [--script <path>]
+                      Write the project's VM script (scripts/vm, or --script),
+                      .svm/config and .svm/provision stubs into this project.
+END
+}
+
+# ---------------------------------------------------------------- the project
+
+# The project is the main checkout of the git repository the current folder is in, so that its
+# worktrees share it, or else the current folder. SVM_VMS_PROJECT names another.
+project_root() {
+    if [ -n "${SVM_VMS_PROJECT:-}" ]; then
+        (cd "$SVM_VMS_PROJECT" && pwd -P)
+        return
+    fi
+    local common
+    if common=$(git rev-parse --path-format=absolute --git-common-dir 2> /dev/null); then
+        case $common in
+            */.git) dirname "$common" ;;
+            *) git rev-parse --show-toplevel 2> /dev/null || pwd -P ;;
+        esac
+    else
+        pwd -P
+    fi
+}
+
+slugify() {
+    local text
+    text=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9]/-/g' -e 's/--*/-/g' -e 's/^-//' -e 's/-$//')
+    text=$(printf '%s' "$text" | cut -c1-"$2" | sed 's/-$//')
+    printf '%s' "${text:-x}"
+}
+
+ROOT=''
+SLUG=''
+TAG=''
+load_project() {
+    [ -n "$ROOT" ] && return
+    ROOT=$(project_root)
+    SLUG=$(slugify "$(basename "$ROOT")" 20)
+    if command -v shasum > /dev/null; then
+        TAG=$(printf '%s' "$ROOT" | shasum | cut -c1-4)
+    else
+        TAG=$(printf '%s' "$ROOT" | sha1sum | cut -c1-4)
+    fi
+}
+
+project_image() { load_project; echo "proj-$SLUG-$TAG-$1"; }
+
+# ---------------------------------------------------------------- svm
+
+check_os() {
+    case ${1:-} in
+        linux | windows) ;;
+        macos)
+            [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "macOS guests run only on an Apple silicon Mac."
+            ;;
+        *) die "the OS is linux, macos or windows, not \"${1:-}\"." ;;
+    esac
+}
+
+image_exists() {
+    svm images --all --json | jq -e --arg id "$1" '.images[] | select(.id == $id and .kind != "catalog")' > /dev/null
+}
+
+machine_exists() { svm info "$1" --json > /dev/null 2>&1; }
+
+machine_field() { svm info "$1" --json | jq -r ".machine.$2"; }
+
+error_code() { printf '%s' "$1" | jq -r '.error.code // empty' 2> /dev/null || true; }
+error_message() { printf '%s' "$1" | jq -r '.error.message // empty' 2> /dev/null || true; }
+
+running_macs() {
+    svm list --json | jq -r '.machines[] | select(.os == "macos" and .state == "running") | .name'
+}
+
+# ---------------------------------------------------------------- ownership
+
+register() {
+    load_project
+    printf 'project=%s\nos=%s\ncreated=%s\n' "$ROOT" "$2" "$(date +%s)" > "$STATE/machines/$1"
+}
+owner_of() { sed -n 's/^project=//p' "$STATE/machines/$1" 2> /dev/null || true; }
+unregister() { rm -f "$STATE/machines/$1"; }
+is_kept() { grep -qx 'keep=1' "$STATE/machines/$1" 2> /dev/null; }
+
+# ---------------------------------------------------------------- locks
+
+LOCKS_HELD=''
+release_locks() {
+    local lock
+    for lock in $LOCKS_HELD; do rm -rf "$lock"; done
+}
+trap release_locks EXIT
+
+# Holds the lock called $1 until this program ends. A lock whose program has gone is taken over.
+lock() {
+    local lock=$STATE/locks/$1 holder waited=0
+    until mkdir "$lock" 2> /dev/null; do
+        holder=$(cat "$lock/pid" 2> /dev/null || true)
+        if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null; then
+            rm -rf "$lock"
+            continue
+        fi
+        if [ $((waited % 300)) -eq 0 ]; then
+            say "Waiting for another build of $1 (process ${holder:-starting}) to finish."
+        fi
+        sleep 10
+        waited=$((waited + 10))
+    done
+    echo $$ > "$lock/pid"
+    LOCKS_HELD="$LOCKS_HELD $lock"
+}
+
+# ---------------------------------------------------------------- machines
+
+machine_prefix() {
+    case $1 in
+        windows) echo "$WINDOWS_PREFIX" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+cmd_new() {
+    local os=${1:-} purpose=work fresh='' keep='' image name
+    check_os "$os"
+    shift
+    if [ $# -gt 0 ] && [ "$1" != -- ] && [ "${1#-}" = "$1" ]; then
+        purpose=$1
+        shift
+    fi
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --fresh) fresh=1 ;;
+            --keep) keep=1 ;;
+            --) shift; break ;;
+            *) die "unknown option $1. Options for svm create go after --." ;;
+        esac
+        shift
+    done
+    for option in "$@"; do
+        case $option in
+            --script* | --ipsw* | --iso* | --edition* | --language* | --password* | --user* | --name*)
+                die "$option isn't for machines of the shared images: put the setup in the project's image (svm-vms save)." ;;
+        esac
+    done
+    load_project
+
+    image=$(project_image "$os")
+    if [ -n "$fresh" ] || ! image_exists "$image"; then
+        image=base-$os
+        image_exists "$image" || die "there is no $image yet. Build it once for the whole computer with: svm-vms base $os (Linux about 10 minutes, macOS and Windows up to an hour)."
+    fi
+
+    purpose=$(slugify "$purpose" 16)
+    if [ -n "$keep" ]; then
+        # A kept machine has a name of its own, without a random part, so that the project finds
+        # it again. Asking for it again gives the one there is.
+        name="$(machine_prefix "$os")-$SLUG-$purpose"
+        if machine_exists "$name"; then
+            [ "$(owner_of "$name")" = "$ROOT" ] || die "$name exists and isn't a machine of this project."
+            say "Using $name, kept from before."
+            echo "$name"
+            return
+        fi
+    else
+        name="$(machine_prefix "$os")-$SLUG-$purpose-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+    fi
+    local out
+    if ! out=$(svm create "$image" --name "$name" "$@" --json 2> /dev/null); then
+        die "$(error_message "$out")"
+    fi
+    register "$name" "$os"
+    [ -n "$keep" ] && echo keep=1 >> "$STATE/machines/$name"
+    say "Made $name from $image${keep:+, kept until it is deleted by name}."
+    echo "$name"
+}
+
+# Runs svm with these arguments and --json, again every 30 seconds while it fails for want of a
+# Mac slot, until the deadline. Installing macOS takes a slot as starting a Mac does. What svm
+# answered last is in SLOT_OUT.
+SLOT_OUT=''
+with_mac_slot() {
+    local deadline=$1 holders mac owner
+    shift
+    while :; do
+        if SLOT_OUT=$(svm "$@" --json 2> /dev/null); then
+            return 0
+        fi
+        [ "$(error_code "$SLOT_OUT")" = limit ] || return 1
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            SLOT_OUT='{"error": {"code": "limit", "message": "No Mac slot came free in time. svm-vms status shows who holds them."}}'
+            return 1
+        fi
+        holders=''
+        for mac in $(running_macs); do
+            owner=$(owner_of "$mac")
+            if [ -n "$owner" ]; then owner=$(basename "$owner"); else owner='not svm-vms'; fi
+            holders="$holders $mac ($owner)"
+        done
+        say "Both Mac slots are taken:$holders. Trying again in 30s."
+        sleep 30
+    done
+}
+
+cmd_start() {
+    local name=${1:-} timeout=1800 gui='' desktop=''
+    [ -n "$name" ] || die "start needs a machine."
+    shift
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --timeout) timeout=$2; shift ;;
+            --gui) gui=--gui ;;
+            --desktop) desktop=1 ;;
+            *) die "unknown option $1." ;;
+        esac
+        shift
+    done
+    local began deadline out
+    began=$(date +%s)
+    deadline=$((began + timeout))
+    if ! with_mac_slot "$deadline" start "$name" $gui; then
+        [ "$(machine_field "$name" state 2> /dev/null)" = running ] || die "$(error_message "$SLOT_OUT")"
+    fi
+    local left=$((deadline - $(date +%s)))
+    [ "$left" -gt 60 ] || left=60
+    if ! out=$(svm wait "$name" --timeout "$left" --json 2> /dev/null); then
+        die "$name started, but its guest didn't answer: $(error_message "$out")"
+    fi
+    if [ -n "$desktop" ]; then
+        # The guest answers before its account has signed in at the screen: a Mac some 20 seconds
+        # before. What only a desktop shows says when it is there.
+        local sign
+        case $(machine_field "$name" os) in
+            macos) sign=Finder ;;
+            windows) sign='Recycle Bin' ;;
+            *) sign=Applications ;;
+        esac
+        left=$((deadline - $(date +%s)))
+        [ "$left" -gt 60 ] || left=60
+        svm until "$name" --text "$sign" --timeout "$left" > /dev/null 2>&1 ||
+            die "$name answers, but its desktop didn't show in time: svm screenshot $name"
+    fi
+    say "$name is ready after $(($(date +%s) - began))s."
+}
+
+delete_machine() {
+    local name=$1 out
+    if machine_exists "$name"; then
+        if ! out=$(svm delete "$name" --force --json 2> /dev/null); then
+            echo "svm-vms: couldn't delete $name: $(error_message "$out")" >&2
+            return 1
+        fi
+    fi
+    unregister "$name"
+    say "Deleted $name."
+}
+
+cmd_rm() {
+    local force='' name owner status=0
+    load_project
+    for name in "$@"; do [ "$name" = --force ] && force=1; done
+    for name in "$@"; do
+        [ "$name" = --force ] && continue
+        owner=$(owner_of "$name")
+        if [ -z "$force" ] && [ "$owner" != "$ROOT" ]; then
+            echo "svm-vms: $name belongs to ${owner:-no project made with svm-vms}, not to $ROOT. Leave it, or add --force if you are sure." >&2
+            status=1
+            continue
+        fi
+        delete_machine "$name" || status=1
+    done
+    return $status
+}
+
+cmd_cleanup() {
+    local images='' all='' file name os status=0
+    for option in "$@"; do
+        case $option in
+            --images) images=1 ;;
+            --all) all=1 ;;
+            *) die "unknown option $option." ;;
+        esac
+    done
+    load_project
+    for file in "$STATE/machines"/*; do
+        [ -e "$file" ] || continue
+        name=$(basename "$file")
+        [ "$(owner_of "$name")" = "$ROOT" ] || continue
+        if is_kept "$name" && [ -z "$all" ]; then
+            say "Keeping $name, which was made with --keep. --all deletes it too."
+            continue
+        fi
+        delete_machine "$name" || status=1
+    done
+    if [ -n "$images" ]; then
+        for os in linux macos windows; do
+            if image_exists "$(project_image "$os")"; then
+                cmd_image_rm "$os" || status=1
+            fi
+        done
+    fi
+    return $status
+}
+
+# ---------------------------------------------------------------- project images
+
+# What a guest frees is given back before it is saved, so the image holds only what is used.
+shrink() {
+    local name=$1 os=$2
+    case $os in
+        linux) svm exec "$name" --timeout 300 -- sudo fstrim -av > /dev/null 2>&1 || true ;;
+        windows) svm exec "$name" --timeout 600 -- powershell -NoProfile -Command "Optimize-Volume -DriveLetter C -ReTrim" > /dev/null 2>&1 || true ;;
+    esac
+}
+
+cmd_save() {
+    local name=${1:-} os image target out
+    [ -n "$name" ] || die "save needs a machine."
+    load_project
+    [ "$(owner_of "$name")" = "$ROOT" ] || die "$name isn't a machine of this project."
+    os=$(machine_field "$name" os)
+    image=$(machine_field "$name" image)
+    [ "$image" = "base-$os" ] || die "$name is made from $image. A project image is saved on top of the base: make the machine with svm-vms new $os --fresh, set it up, and save that one."
+    target=$(project_image "$os")
+    lock "$target"
+    [ "$(machine_field "$name" state)" = running ] && shrink "$name" "$os"
+    say "Saving $name as $target, on top of base-$os."
+    image_exists "$target-next" && svm image delete "$target-next" > /dev/null
+    if ! out=$(svm image save "$name" "$target-next" --on-top --delete --json 2> /dev/null); then
+        die "$(error_message "$out")"
+    fi
+    unregister "$name"
+    if image_exists "$target"; then
+        if ! out=$(svm image delete "$target" --json 2> /dev/null); then
+            die "the new image is $target-next, but the old $target can't be deleted yet: $(error_message "$out") Delete those machines (svm-vms cleanup), then: svm image delete $target && svm image rename $target-next $target"
+        fi
+    fi
+    svm image rename "$target-next" "$target" > /dev/null
+    if [ "$os" = macos ]; then
+        say "Saved $target, an APFS clone of base-macos: it takes room only for what the setup wrote, though svm counts the whole disk."
+    else
+        say "Saved $target: $(svm images --all --json | jq -r --arg id "$target" '.images[] | select(.id == $id) | .size / 1048576 | floor') MiB of its own."
+    fi
+    echo "$target"
+}
+
+cmd_image_rm() {
+    local os=${1:-} target out
+    check_os "$os"
+    target=$(project_image "$os")
+    image_exists "$target" || die "this project has no $os image."
+    if ! out=$(svm image delete "$target" --json 2> /dev/null); then
+        die "$(error_message "$out")"
+    fi
+    say "Deleted $target."
+}
+
+# ---------------------------------------------------------------- bases
+
+newest() { ls -t "$@" 2> /dev/null | head -n 1 || true; }
+
+build_machine_name() {
+    case $1 in
+        windows) echo "$WINDOWS_PREFIX-base-build" ;;
+        *) echo "$1-base-build" ;;
+    esac
+}
+
+guest_run() {
+    local name=$1
+    shift
+    local out status
+    set +e
+    out=$(svm exec "$name" --timeout 5400 -- "$@" 2>&1)
+    status=$?
+    set -e
+    printf '%s\n' "$out" | tail -n 40 >&2
+    [ $status -eq 0 ] || die "the setup in $name failed (status $status). The machine is kept for a look: svm ssh $name"
+}
+
+build_linux() {
+    local name=$1
+    say "Creating $name from ubuntu-24.04 with the Xfce desktop."
+    svm create ubuntu-24.04 --name "$name" --script xfce --memory 4G > /dev/null
+    svm start "$name" > /dev/null
+    say "Waiting for its first start and the desktop's setup (about 10 minutes the first time)."
+    svm wait "$name" > /dev/null
+    svm cp "$SKILL_DIR/provision/linux.sh" "$name:provision.sh" > /dev/null
+    say "Installing the tools."
+    guest_run "$name" sudo sh provision.sh "$(machine_field "$name" user)"
+}
+
+build_macos() {
+    local name=$1 ipsw
+    ipsw=$(newest "$SVM_CACHE_DIR"/restore/*.ipsw)
+    say "Creating $name from ${ipsw:-the latest restore image from Apple}. Unattended setup takes 20 to 40 minutes."
+    with_mac_slot $(($(date +%s) + 14400)) create macos --name "$name" --password "$MAC_PASSWORD" ${ipsw:+--ipsw "$ipsw"} ||
+        die "$(error_message "$SLOT_OUT")"
+    cmd_start "$name" --timeout 7200
+    svm cp "$SKILL_DIR/provision/macos.sh" "$name:provision.sh" > /dev/null
+    say "Installing the Command Line Tools and Homebrew."
+    guest_run "$name" sh -c "printf '%s\n' \"\$1\" | sudo -S -p '' sh provision.sh \"\$(id -un)\"" sh "$MAC_PASSWORD"
+}
+
+build_windows() {
+    local name=$1 iso
+    iso=$(newest "$SVM_CACHE_DIR"/windows/Windows11_*.iso "$SVM_CACHE_DIR"/windows/Win11_*.iso)
+    say "Creating $name from ${iso:-Windows 11 downloaded from Microsoft}. Setup takes 10 to 30 minutes."
+    svm create windows --name "$name" ${iso:+--iso "$iso"} > /dev/null
+    svm start "$name" > /dev/null
+    svm wait "$name" > /dev/null
+    # The agent answers while Windows still shows its first-run screens. Saved then, every machine
+    # would go through their end again: the base is set up once the account is at its desktop.
+    say "Waiting for the first-run screens to end and the account to reach its desktop."
+    svm until "$name" --text "Recycle Bin" --timeout 1800 > /dev/null ||
+        die "$name didn't reach its desktop. The machine is kept for a look: svm screenshot $name"
+    svm cp "$SKILL_DIR/provision/windows.ps1" "$name:provision.ps1" > /dev/null
+    say "Installing the tools."
+    guest_run "$name" powershell -NoProfile -ExecutionPolicy Bypass -File provision.ps1
+}
+
+cmd_base() {
+    local os=${1:-} rebuild='' target name before out
+    check_os "$os"
+    [ "${2:-}" = --rebuild ] && rebuild=1
+    if [ -z "$rebuild" ] && image_exists "base-$os"; then
+        echo "base-$os"
+        return
+    fi
+    lock "base-$os"
+    if [ -z "$rebuild" ] && image_exists "base-$os"; then
+        echo "base-$os"
+        return
+    fi
+    target=base-$os
+    [ -n "$rebuild" ] && target=base-$os-next
+    image_exists "$target" && svm image delete "$target" > /dev/null
+    name=$(build_machine_name "$os")
+    if machine_exists "$name"; then
+        say "Deleting $name, left by a build that didn't finish."
+        svm delete "$name" --force > /dev/null
+    fi
+    before=$(svm images --all --json | jq -r '.images[] | select(.kind == "automatic") | .id')
+    local began
+    began=$(date +%s)
+    "build_$os" "$name"
+    say "Stopping $name and saving it as $target."
+    svm stop "$name" --timeout 120 > /dev/null
+    if ! out=$(svm image save "$name" "$target" --delete --json 2> /dev/null); then
+        die "$(error_message "$out")"
+    fi
+    # An automatic image that the build's setup scripts left is the same system again: the base
+    # stands alone, so it goes.
+    for image in $(svm images --all --json | jq -r '.images[] | select(.kind == "automatic") | .id'); do
+        printf '%s\n' "$before" | grep -qx "$image" || svm image delete "$image" > /dev/null 2>&1 || true
+    done
+    if [ -n "$rebuild" ]; then
+        if image_exists "base-$os"; then
+            if svm image delete "base-$os" > /dev/null 2>&1; then
+                :
+            else
+                local old
+                old="base-$os-old-$(date +%Y%m%d%H%M)"
+                svm image rename "base-$os" "$old" > /dev/null
+                say "Project images stand on the old base, now called $old. It can be deleted once they are saved again from the new one."
+            fi
+        fi
+        svm image rename "$target" "base-$os" > /dev/null
+    fi
+    say "Built base-$os in $((($(date +%s) - began) / 60)) minutes."
+    echo "base-$os"
+}
+
+# ---------------------------------------------------------------- status
+
+age() {
+    local seconds=$(($(date +%s) - $1))
+    if [ $seconds -ge 86400 ]; then
+        echo "$((seconds / 86400))d"
+    elif [ $seconds -ge 3600 ]; then
+        echo "$((seconds / 3600))h"
+    else
+        echo "$((seconds / 60))m"
+    fi
+}
+
+cmd_status() {
+    local machines images os line name owner macs
+    load_project
+    machines=$(svm list --json)
+    images=$(svm images --all --json)
+
+    echo "Bases"
+    for os in linux macos windows; do
+        line=$(printf '%s' "$images" | jq -r --arg id "base-$os" '.images[] | select(.id == $id) | "\(.size / 1073741824 * 10 | floor / 10) GiB"')
+        printf '  %-14s %s\n' "base-$os" "${line:-missing: svm-vms base $os}"
+    done
+
+    macs=$(printf '%s' "$machines" | jq -r '.machines[] | select(.os == "macos" and .state == "running") | .name')
+    echo
+    echo "Mac slots: $(printf '%s' "$macs" | grep -c . || true) of $MAC_SLOTS used"
+    for name in $macs; do
+        owner=$(owner_of "$name")
+        printf '  %-40s %s\n' "$name" "${owner:-not made with svm-vms}"
+    done
+
+    echo
+    echo "Machines"
+    printf '%s' "$machines" | jq -r '.machines[] | [.name, .state, .os, .image, (.disk_used / 1048576 | floor | tostring) + " MiB", (.created | tostring)] | @tsv' |
+        while IFS=$'\t' read -r name state os image used created; do
+            owner=$(owner_of "$name")
+            if [ -z "$owner" ]; then
+                owner='(not svm-vms)'
+            elif [ "$owner" = "$ROOT" ]; then
+                owner='this project'
+            else
+                owner=$(basename "$owner")
+            fi
+            is_kept "$name" && owner="$owner, kept"
+            printf '  %-40s %-8s %-8s %-22s %10s %5s  %s\n' "$name" "$state" "$os" "$image" "$used" "$(age "$created")" "$owner"
+        done
+
+    echo
+    echo "Images"
+    printf '%s' "$images" | jq -r '.images[] | select(.kind != "catalog") | [.id, .kind, (.base // "-"), (.size / 1048576 | floor | tostring) + " MiB"] | @tsv' |
+        while IFS=$'\t' read -r name kind base size; do
+            case $name in
+                base-*) role='shared base' ;;
+                proj-*) role='project image' ;;
+                *) role='not svm-vms' ;;
+            esac
+            printf '  %-36s %-10s on %-14s %12s  %s\n' "$name" "$kind" "$base" "$size" "$role"
+        done
+
+    echo
+    echo "Disk (APFS clones count in full in each, so Mac disks are counted more than once)"
+    du -sh "$SVM_HOME_DIR"/* "$SVM_CACHE_DIR"/* 2> /dev/null | sed 's/^/  /'
+    df -h "$HOME" | awk 'NR == 2 { print "  free: " $4 " of " $2 }'
+}
+
+cmd_gc() {
+    local hours=24 yes='' file name owner created state found=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --hours) hours=$2; shift ;;
+            --yes) yes=1 ;;
+            *) die "unknown option $1." ;;
+        esac
+        shift
+    done
+    for file in "$STATE/machines"/*; do
+        [ -e "$file" ] || continue
+        name=$(basename "$file")
+        if ! machine_exists "$name"; then
+            unregister "$name"
+            continue
+        fi
+        owner=$(owner_of "$name")
+        created=$(sed -n 's/^created=//p' "$file")
+        state=$(machine_field "$name" state)
+        if [ ! -d "$owner" ] || { ! is_kept "$name" && [ "$state" != running ] && [ $(($(date +%s) - created)) -gt $((hours * 3600)) ]; }; then
+            found=1
+            printf '  %-40s %-8s %5s  %s\n' "$name" "$state" "$(age "$created")" "$owner"
+            [ -n "$yes" ] && delete_machine "$name"
+        fi
+    done
+    [ -n "$found" ] || echo "Nothing to collect."
+    [ -n "$found" ] && [ -z "$yes" ] && echo "Add --yes to delete these."
+    return 0
+}
+
+# Writes what a project needs to run its work in machines: scripts/vm, .svm/config, and a stub
+# in .svm/provision for each OS, for the project's own tools. Files that exist are left alone.
+cmd_init() {
+    local dev='' tests='' script=scripts/vm os file wrote=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --dev) dev=$2; shift ;;
+            --test) tests=$2; shift ;;
+            --script) script=${2#./}; shift ;;
+            *) die "unknown option $1. Use: svm-vms init --dev <os> [--test \"<os> ...\"] [--script <path>]" ;;
+        esac
+        shift
+    done
+    [ -n "$dev" ] || die "init needs --dev <os>, the OS that builds and tests run in."
+    check_os "$dev"
+    tests=${tests:-$dev}
+    for os in $tests; do check_os "$os"; done
+    load_project
+    case $script in
+        /* | *..*) die "--script is a path in the project, such as tools/vm." ;;
+    esac
+    mkdir -p "$ROOT/$(dirname "$script")" "$ROOT/.svm/provision"
+    if [ ! -e "$ROOT/$script" ]; then
+        cp "$SKILL_DIR/templates/vm" "$ROOT/$script"
+        chmod +x "$ROOT/$script"
+        wrote="$wrote $script"
+    fi
+    if [ ! -e "$ROOT/.svm/config" ]; then
+        {
+            echo "SCRIPT=$script"
+            echo "DEV_OS=$dev"
+            echo "TEST_OSES=\"$tests\""
+            for os in linux macos windows; do echo "OPTIONS_$os=''"; done
+        } > "$ROOT/.svm/config"
+        wrote="$wrote .svm/config"
+    fi
+    for os in $(printf '%s\n' $dev $tests | awk '!seen[$0]++'); do
+        case $os in
+            windows)
+                file=$ROOT/.svm/provision/windows.ps1
+                [ -e "$file" ] || { printf '%s\n' "\$ErrorActionPreference = 'Stop'" > "$file"; wrote="$wrote .svm/provision/windows.ps1"; }
+                ;;
+            *)
+                file=$ROOT/.svm/provision/$os.sh
+                [ -e "$file" ] || { printf '#!/bin/sh\nset -eu\n' > "$file"; wrote="$wrote .svm/provision/$os.sh"; }
+                ;;
+        esac
+    done
+    say "Wrote:${wrote:- nothing, all there already}."
+    say "Next: put the project's tools in .svm/provision, then $script image."
+}
+
+cmd_project() {
+    load_project
+    echo "project: $ROOT"
+    echo "short name: $SLUG"
+    for os in linux macos windows; do echo "$os image: $(project_image "$os")"; done
+}
+
+# ----------------------------------------------------------------
+
+command -v svm > /dev/null || die "svm isn't installed: brew install swiftvm-app/tap/svm, or curl -fsSL https://github.com/swiftvm-app/cli/releases/latest/download/install.sh | sh"
+command -v jq > /dev/null || die "jq isn't installed: brew install jq, or apt install jq."
+
+case ${1:-help} in
+    new) shift; cmd_new "$@" ;;
+    start) shift; cmd_start "$@" ;;
+    rm | delete) shift; cmd_rm "$@" ;;
+    cleanup) shift; cmd_cleanup "$@" ;;
+    save) shift; cmd_save "$@" ;;
+    image-rm) shift; cmd_image_rm "$@" ;;
+    base) shift; cmd_base "$@" ;;
+    status) cmd_status ;;
+    gc) shift; cmd_gc "$@" ;;
+    project) cmd_project ;;
+    init) shift; cmd_init "$@" ;;
+    help | -h | --help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac
