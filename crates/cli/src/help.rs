@@ -186,7 +186,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "focus",
                 "<machine> <target>",
-                "Give an element the keyboard, so that key Return then presses a button or opens a menu. A part that can't be given it that way is clicked.",
+                "Give an element the keyboard, so that the key that follows goes to it: Return presses a button, space opens a Mac's pop-up button or a Linux or Windows menu button, as it does for a person. A part that can't be given the keyboard that way is clicked instead, as a Mac's menu bar items are, which opens their menu.",
             ),
             (
                 "set",

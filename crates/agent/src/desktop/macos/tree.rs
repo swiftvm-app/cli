@@ -588,10 +588,30 @@ fn focus(found: &Found) -> Result<(), Error> {
                 Err(found.failed("can't be raised this way. Click on it instead."))
             }
         }
-        _ => found
-            .element
-            .set("AXFocused", &Object::truth())
-            .map_err(|_| found.failed("can't be given the keyboard this way. Click on it instead.")),
+        _ => {
+            let refused = || found.failed("can't be given the keyboard this way. Click on it instead.");
+            found
+                .element
+                .set("AXFocused", &Object::truth())
+                .map_err(|_| refused())?;
+            // Some parts say yes and keep the keyboard where it was, as a menu of the menu bar
+            // does: then it isn't theirs, and a key that follows would go to something else.
+            let held = settle(
+                || {
+                    found
+                        .element
+                        .attribute("AXFocused")
+                        .ok()
+                        .and_then(|value| value.truthy())
+                },
+                |held| *held,
+            );
+            if held == Some(false) {
+                Err(refused())
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
