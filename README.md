@@ -65,7 +65,7 @@ To use an existing download, add `--ipsw /path/to/UniversalMac_Restore.ipsw` to 
 
 In Setup Assistant, give the account the short name specified at creation. Open Terminal **inside the guest** and run `sudo sh /Volumes/SVMTOOLS/install.sh`. For `svm ssh`, also enable **Remote Login** in System Settings → General → Sharing.
 
-With macOS 27 or later on both host and guest, adding `--password` to `create macos` provisions the account, enables Remote Login, installs the tools and allows them to read and work the screen (see [below](#see-and-work-a-guests-desktop)), on first boot. A plain `start` runs the guest headlessly.
+With macOS 27 or later on both host and guest, adding `--password` to `create macos` provisions the account, enables Remote Login, installs the tools, has the account sign in by itself when the Mac starts (it is the account's password in `/etc/kcpassword`, which only root reads), and allows the tools to read and work the screen (see [below](#see-and-work-a-guests-desktop)), on first boot. Machines made from an image saved from it start at their desktop, ready to be looked at. A plain `start` runs the guest headlessly.
 
 ```sh
 svm wait dev-mac

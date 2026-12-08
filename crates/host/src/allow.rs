@@ -157,14 +157,16 @@ impl Host {
                     let listed = listed_name();
                     let window = rect(frame);
                     let picture = self.screenshot(name)?;
+                    // The name is also on a notification that may lie over the window, which is no
+                    // line of the list: the one that is in the window, and is only the name, is.
                     let found = ocr::lines(&picture).and_then(|lines| {
                         lines
                             .into_iter()
-                            .find(|line| line.text.to_lowercase().contains(&listed))
+                            .filter(|line| line.text.to_lowercase().contains(&listed))
+                            .filter_map(|line| switch_place(line.frame, window).map(|place| (line, place)))
+                            .min_by_key(|(line, _)| line.text.chars().count())
                     });
-                    if let Some(line) = found
-                        && let Some(place) = switch_place(line.frame, window)
-                    {
+                    if let Some((_, place)) = found {
                         break place;
                     }
                 }
@@ -201,9 +203,62 @@ impl Host {
     }
 }
 
+/// What macOS keeps in /etc/kcpassword to sign an account in at startup: the password, a zero
+/// after it, and zeros up to a multiple of 12 bytes, each byte exclusive-or'd with a fixed key
+/// that repeats. It is no secret from root, who can read the account's password in any case.
+fn kcpassword(password: &str) -> String {
+    const KEY: [u8; 11] = [0x7d, 0x89, 0x52, 0x23, 0xd2, 0xbc, 0xdd, 0xea, 0xa3, 0xb9, 0x1f];
+    let mut bytes = password.as_bytes().to_vec();
+    bytes.resize((bytes.len() + 1).div_ceil(12) * 12, 0);
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(at, byte)| format!("{:02x}", byte ^ KEY[at % KEY.len()]))
+        .collect()
+}
+
+impl Host {
+    /// Has the Mac of `name` sign `user` in by itself when it starts, so that there is a desktop
+    /// to read, in this machine and in every machine made from an image saved from it.
+    pub fn sign_in_automatically(&self, name: &str, user: &str, password: &str) -> Result<()> {
+        let script = format!(
+            "echo {} | xxd -r -p > /etc/kcpassword && chmod 600 /etc/kcpassword && chown root:wheel /etc/kcpassword && defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser '{}'",
+            kcpassword(password),
+            user.replace('\'', "")
+        );
+        let options = crate::ExecOptions {
+            arguments: vec!["sh".into(), "-c".into(), script],
+            user: Some("root".into()),
+            timeout: Some(Duration::from_secs(30)),
+            ..crate::ExecOptions::default()
+        };
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let ended = self.exec(name, options, None, &mut output, &mut errors)?;
+        if let Some(error) = ended.error {
+            return Err(error);
+        }
+        if !ended.success() {
+            return Err(failed(format!(
+                "The Mac couldn't be set to sign in by itself: {}",
+                String::from_utf8_lossy(&errors).trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_password_for_signing_in_is_kept_the_way_macos_keeps_it() {
+        // Known from a Mac that signed this account in by itself.
+        assert_eq!(kcpassword("tester-pw-1"), "09ec2157b7cef09ad4942e7d");
+        // A password that fills a block exactly still ends in a zero, which takes a block more.
+        assert_eq!(kcpassword("abcdefghijk").len(), 24);
+        assert_eq!(kcpassword("a").len(), 24);
+    }
 
     #[test]
     fn the_switch_is_at_the_end_of_the_line() {

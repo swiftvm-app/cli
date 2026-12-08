@@ -905,6 +905,15 @@ fn allow_screen(service: &Service, password: &str) {
         return;
     };
     let Ok(host) = crate::Host::open() else { return };
+    // A desktop to read is one that is logged in: the Mac signs its account in by itself from
+    // now on, in this machine and in every machine of an image saved from it.
+    match host.sign_in_automatically(&config.name, &config.user, password) {
+        Ok(()) => log("The Mac signs in by itself."),
+        Err(error) => log(&format!(
+            "Couldn't have the Mac sign in by itself: {}",
+            error.message
+        )),
+    }
     for attempt in 1..=ATTEMPTS {
         if service.shared.state() != State::Running {
             return;
