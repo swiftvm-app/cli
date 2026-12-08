@@ -49,14 +49,15 @@ pub fn trust(request: &Trust) -> Result<Trusted, Error> {
 /// Where things are as the system says without being asked.
 pub fn state() -> Trusted {
     let windows = ax::windows();
+    let display = ax::display();
     let (settings, sheet, question) = frames(&windows);
     Trusted {
         accessibility: ax::is_trusted(false),
         settings,
         sheet,
         question,
-        login_window: Some(login_in_front(&windows)),
-        display: Some(ax::display()),
+        login_window: Some(login_in_front(&windows, display)),
+        display: Some(display),
         session: true,
         logged_in: true,
     }
@@ -177,12 +178,21 @@ fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool, Option<[i64; 4]>) {
 }
 
 /// Whether the login window is what is in front: it is on the screen, and no window of anything
-/// else is in front of it.
-fn login_in_front(windows: &[Window]) -> bool {
+/// else is in front of it. macOS puts it up as the loginwindow program, or, as it does now, as
+/// a window of SecurityAgent that covers the whole display, where a question for a password of
+/// the settings is a small one.
+fn login_in_front(windows: &[Window], [width, height]: [i64; 2]) -> bool {
+    let covers = |window: &Window| {
+        window.bounds.size.width >= width as f64 * 0.9 && window.bounds.size.height >= height as f64 * 0.9
+    };
     windows
         .iter()
-        .find(|window| window.layer == 0 || window.owner == LOGIN)
-        .is_some_and(|front| front.owner == LOGIN)
+        .find(|window| {
+            window.layer == 0 || window.owner == LOGIN || PASSWORD.contains(&window.owner.as_str())
+        })
+        .is_some_and(|front| {
+            front.owner == LOGIN || (PASSWORD.contains(&front.owner.as_str()) && covers(front))
+        })
 }
 
 #[cfg(test)]
@@ -226,16 +236,39 @@ mod tests {
 
     #[test]
     fn the_login_window_is_in_front_when_nothing_else_is() {
-        assert!(login_in_front(&[
-            window("Window Server", 25, [0.0, 0.0, 1024.0, 30.0]),
-            window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
-        ]));
-        assert!(!login_in_front(&[
-            window("TextEdit", 0, [0.0, 0.0, 600.0, 400.0]),
-            window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
-        ]));
-        assert!(!login_in_front(&[window("Safari", 0, [0.0, 0.0, 10.0, 10.0])]));
-        assert!(!login_in_front(&[]));
+        let display = [1024, 768];
+        assert!(login_in_front(
+            &[
+                window("Window Server", 25, [0.0, 0.0, 1024.0, 30.0]),
+                window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
+            ],
+            display
+        ));
+        // It is a window of SecurityAgent that covers the display, where nothing is logged in.
+        assert!(login_in_front(
+            &[window("SecurityAgent", -1, [0.0, 0.0, 1024.0, 768.0])],
+            display
+        ));
+        // A small question for a password isn't the login window.
+        assert!(!login_in_front(
+            &[
+                window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
+                window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
+            ],
+            display
+        ));
+        assert!(!login_in_front(
+            &[
+                window("TextEdit", 0, [0.0, 0.0, 600.0, 400.0]),
+                window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
+            ],
+            display
+        ));
+        assert!(!login_in_front(
+            &[window("Safari", 0, [0.0, 0.0, 10.0, 10.0])],
+            display
+        ));
+        assert!(!login_in_front(&[], display));
     }
 
     #[test]
