@@ -77,9 +77,17 @@ fn compile_arguments(script: &std::path::Path, program: &std::path::Path) -> Vec
 fn prepared() -> Result<PathBuf, Error> {
     static GATE: Mutex<()> = Mutex::new(());
     let _only_one = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let folder = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))
-        .join(NAME)
-        .join("desktop");
+    // In the agent's own folder, where only administrators and SYSTEM may put a file: what is
+    // made here is run by SYSTEM (the script) and by the account at the screen (the program),
+    // and a folder that any account could write to would let one make the other run its own.
+    let folder = std::env::current_exe()
+        .ok()
+        .and_then(|program| program.parent().map(|folder| folder.join("desktop")))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
+                .join(NAME)
+                .join("desktop")
+        });
     let stem = format!("uia-{}", hash(SCRIPT));
     let script = folder.join(format!("{stem}.ps1"));
     let program = script.with_extension("exe");
