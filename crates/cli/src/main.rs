@@ -532,9 +532,14 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             };
             match host.allow(name, &password, &mut said) {
                 Ok(()) => {}
-                // A machine that isn't there or isn't running can't be asked, as in the desktop
-                // commands.
-                Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::NotRunning) => {
+                // A machine that isn't there or isn't running can't be asked, and one that isn't a
+                // Mac has nothing to allow, as in the desktop commands, which say 125.
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::NotFound | ErrorCode::NotRunning | ErrorCode::Unsupported
+                    ) =>
+                {
                     return Ok(screen::refused(&error, json, false));
                 }
                 Err(error) => return Err(error),

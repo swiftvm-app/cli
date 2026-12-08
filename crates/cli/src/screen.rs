@@ -407,6 +407,17 @@ pub fn parse_chain(command: &str, words: &[String]) -> Result<(String, Vec<(Stri
         };
         steps.push((name.clone(), parse(name, rest)?));
     }
+    // A picture on the standard output would be bytes in the middle of the text that the steps
+    // print, or of the one document that --json is.
+    if steps.len() > 1
+        && steps.iter().any(|(_, step)| {
+            matches!(step, Step::Plain { command, words } if command == "screenshot" && words.iter().any(|word| word == "-"))
+        })
+    {
+        return Err(invalid(
+            "screenshot - can't be one of several steps, as its picture would be mixed into what the others print. Name a file.",
+        ));
+    }
     Ok((machine, steps))
 }
 

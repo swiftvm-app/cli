@@ -445,3 +445,12 @@ fn only_a_bare_return_may_open_a_menu() {
         assert!(!is_return(&words(other)), "{other:?}");
     }
 }
+
+#[test]
+fn a_picture_on_the_standard_output_cant_be_one_of_several_steps() {
+    let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+    assert!(parse_chain("screenshot", &words("dev -")).is_ok());
+    assert!(parse_chain("look", &words("dev --then screenshot - --then look")).is_err());
+    assert!(parse_chain("screenshot", &words("dev - --then look")).is_err());
+    assert!(parse_chain("look", &words("dev --then screenshot shot.png")).is_ok());
+}

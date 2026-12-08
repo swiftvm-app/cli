@@ -533,3 +533,17 @@ fn a_stopped_machine_can_no_more_be_asked_than_a_missing_one() {
     );
     std::fs::remove_dir_all(store).unwrap();
 }
+
+#[test]
+fn allow_on_a_machine_that_is_not_a_mac_says_125_as_the_screen_commands_do() {
+    let store = stopped("allow-linux", "linux");
+    let output = command(&store, &["allow", "idle", "--password", "x", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (output.status.code(), &value["error"]["code"]),
+        (Some(125), &json!("unsupported"))
+    );
+    std::fs::remove_dir_all(store).unwrap();
+}
