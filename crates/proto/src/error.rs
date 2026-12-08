@@ -40,6 +40,8 @@ pub enum ErrorCode {
     InUse,
     /// A limit of this computer, which frees up when something stops: another try later may work.
     Limit,
+    /// A text or an id on the screen fits several things, and none was acted on.
+    Ambiguous,
     /// A code from a newer version.
     #[serde(other)]
     Unknown,

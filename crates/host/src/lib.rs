@@ -8,6 +8,7 @@ mod client;
 mod console;
 mod desktop;
 mod download;
+pub mod elements;
 mod engine;
 mod guest;
 mod host;
