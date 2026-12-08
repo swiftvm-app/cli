@@ -156,7 +156,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "screenshot",
                 "<machine> [<file> | -]",
-                "Save the full guest screen as a PNG, in the screen's pixels. By default, print its path in the runtime folder. Use - to write the PNG to standard output. With --json, the result has width, height and scale: the pixels that make one point, 2 on a Retina Mac. Every place the commands take or print is in points, so divide a place in the picture by the scale, or take look --image, whose pixels are points.",
+                "Save the full guest screen as a PNG, in the screen's pixels. By default, print its path in the runtime folder. Use - to write the PNG to standard output, which can't be done in a chain of steps. With --json, the result has width, height and scale: the pixels that make one point, 2 on a Retina Mac. Every place the commands take or print is in points, so divide a place in the picture by the scale, or take look --image, whose pixels are points.",
             ),
             (
                 "look",
@@ -191,7 +191,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "set",
                 "<machine> <target> <text>",
-                "Replace what a text field holds. The guest's accessibility puts the text in where the field takes a value; where it doesn't, the field is given the keyboard, all of it is selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and the text is typed over it. It reads the field again and fails if it holds something else. '' empties it.",
+                "Replace what a text field holds. The guest's accessibility puts the text in where the field takes a value; where it doesn't, the field is given the keyboard, all of it is selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and the text is typed over it: for a text field only, and any other element (a button, a link) is refused. It reads the field again and fails if it holds something else, except a password's, which says nothing of what it holds. '' empties it.",
             ),
             (
                 "until",

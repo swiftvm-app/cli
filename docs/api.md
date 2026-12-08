@@ -224,7 +224,7 @@ What the agent in a running guest reports:
 | `image export <image> <file>` | `{"exported": "<image>", "file": "<file>"}` |
 | `image import <file>` | `{"image": Image}`. Reports progress |
 | `vnc <machine>` | `{"socket": "<path>"}`. See [The screen](#the-screen) |
-| `screenshot <machine> [<file>]` | `{"path": "<file>", "width": 1280, "height": 800, "scale": 1.0}`. The picture is in the screen's pixels. `scale` is how many of them make one point: places in every other command are in points, so a place in the picture divided by `scale` is one for them. With `-` as the file, the PNG goes to standard output and nothing else is printed |
+| `screenshot <machine> [<file>]` | `{"path": "<file>", "width": 1280, "height": 800, "scale": 1.0}`. The picture is in the screen's pixels. `scale` is how many of them make one point: places in every other command are in points, so a place in the picture divided by `scale` is one for them. With `-` as the file, the PNG goes to standard output and nothing else is printed; it is refused as a step of a chain, whose output it would mix with |
 | `look`, `click`, `move`, `drag`, `scroll`, `focus`, `set`, `until`, `type`, `key`, `open`, `allow` | See [The desktop](#the-desktop) |
 | `clipboard <machine> [<text>]` | `{"text": "..."}` |
 | `disk info <machine>` | `{"machine": "<machine>", "layers": [...]}`: each layer's `path`, `hash`, `sealed`, `capacity`, `file_bytes`, `used_by`, `contents` |
@@ -262,7 +262,7 @@ An `Element`: `{"number": 12, "role": "button", "label": "Save", "id": "settings
 | `drag` | `{"dragged": {"from": [x, y], "to": [x, y]}, "from": Element, "to": Element}` |
 | `scroll` | `{"scrolled": "down", "notches": 3, "element": Element}` |
 | `focus` | `{"focused": [x, y], "element": Element}`. On a Mac a menu bar item takes the keyboard in name only: it is remembered for a Return that follows |
-| `set` | `{"set": <characters>, "element": Element}`. Where the guest's accessibility won't take the value, the field is given the keyboard, selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and typed into, or cleared with Delete for `''`, and read again: `guest` if it holds something else. An element read off the pixels has no field to set: `not-found` |
+| `set` | `{"set": <characters>, "element": Element}`. Where the guest's accessibility won't take the value, the field is given the keyboard, selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and typed into, or cleared with Delete for `''`, and read again: `guest` if it holds something else, unless it is a password's field (state `secure`), which isn't read. Only a text field is typed into: any other element that takes no text is refused as the guest says (`unsupported`). An element read off the pixels has no field to set: `not-found` |
 | `until` | `{"until": "“Saved” is on the screen after 1.2 s", "seconds": 1.2}`. Exit status 124 and `{"error": {"code": "timed-out", ...}}` when it ran out of time |
 | `allow <machine> --password <password>` | `{"allowed": "<machine>"}`. Reports progress on standard error: `{"progress": "allowing", "step": "..."}`. A guest that isn't a Mac is `unsupported` |
 
