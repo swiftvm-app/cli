@@ -411,7 +411,8 @@ impl Inner {
                 let path = self.readable(&place)?;
                 let metadata = fs::metadata(&path)?;
                 let base = request.path.trim_end_matches('/').to_string();
-                entries.push(entry(&self.href(&base, metadata.is_dir()), &metadata));
+                let read_only = matches!(&place, Place::In { share, .. } if share.read_only);
+                entries.push(entry(&self.href(&base, metadata.is_dir()), &metadata, read_only));
                 if metadata.is_dir() && !depth_zero {
                     let root = match &place {
                         Place::In { share, .. } => share.path.canonicalize()?,
@@ -432,7 +433,7 @@ impl Inner {
                             continue;
                         };
                         let href = self.href(&format!("{base}/{name}"), metadata.is_dir());
-                        entries.push(entry(&href, &metadata));
+                        entries.push(entry(&href, &metadata, read_only));
                     }
                 }
             }
@@ -824,14 +825,23 @@ fn remove(path: &Path) -> io::Result<()> {
 /// A folder's entry, of what may not be on this computer: the list of the folders itself.
 fn folder_entry(href: String, metadata: Option<&fs::Metadata>) -> String {
     let modified = metadata.and_then(|metadata| metadata.modified().ok());
-    properties(&href, true, 0, modified)
+    properties(&href, true, 0, modified, false)
 }
 
-fn entry(href: &str, metadata: &fs::Metadata) -> String {
-    properties(href, metadata.is_dir(), metadata.len(), metadata.modified().ok())
+fn entry(href: &str, metadata: &fs::Metadata, read_only: bool) -> String {
+    properties(
+        href,
+        metadata.is_dir(),
+        metadata.len(),
+        metadata.modified().ok(),
+        read_only,
+    )
 }
 
-fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>) -> String {
+/// `read_only` marks a file with the attribute that Windows' client reads, so that it refuses to
+/// open the file for writing or to delete it itself, instead of keeping the change in its cache
+/// as if the server had taken it, and answering a refusal at the end with nothing.
+fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>, read_only: bool) -> String {
     let seconds = modified
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs());
@@ -855,8 +865,13 @@ fn properties(href: &str, folder: bool, size: u64, modified: Option<SystemTime>)
             "<D:resourcetype/><D:getcontentlength>{size}</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype><D:getetag>\"{size:x}-{seconds:x}\"</D:getetag>"
         )
     };
+    let attributes = if read_only && !folder {
+        "<W:Win32FileAttributes xmlns:W=\"urn:schemas-microsoft-com:\">00000001</W:Win32FileAttributes>"
+    } else {
+        ""
+    };
     format!(
-        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{name}{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{name}{kind}<D:creationdate>{}</D:creationdate><D:getlastmodified>{}</D:getlastmodified>{attributes}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
         xml(href),
         iso_date(seconds),
         http_date(seconds),
@@ -1524,6 +1539,12 @@ mod tests {
         // Reading it, and copying out of it, are what it is for.
         let (status, _, body) = fixture.request("GET", "/ro/kept.txt", "", b"");
         assert_eq!((status, body.as_slice()), (200, &b"kept"[..]));
+        // Windows' client is told that its files are read-only, so that it refuses changes itself.
+        let (status, _, body) = fixture.request("PROPFIND", "/ro/", "Depth: 1\r\n", b"");
+        assert_eq!(status, 207);
+        assert!(String::from_utf8_lossy(&body).contains("Win32FileAttributes"));
+        let (_, _, body) = fixture.request("PROPFIND", "/My%20Files/", "Depth: 1\r\n", b"");
+        assert!(!String::from_utf8_lossy(&body).contains("Win32FileAttributes"));
         let (status, ..) = fixture.request("PROPFIND", "/ro/", "Depth: 1\r\n", b"");
         assert_eq!(status, 207);
         let (status, ..) = fixture.request("COPY", "/ro/kept.txt", out.as_str(), b"");
