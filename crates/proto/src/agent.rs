@@ -5,6 +5,9 @@
 //! [`Answer`]. After a yes, what follows depends on the job:
 //!
 //! - [`Job::Info`], [`Job::SetClock`] [`Job::Mount`] and [`Job::Shutdown`]: nothing. The answer is all.
+//! - [`Job::Act`]: nothing. The answer says whether it was done.
+//! - [`Job::Elements`] and [`Job::Trust`]: one JSON document as output ([`crate::desktop::Tree`],
+//!   [`crate::desktop::Trusted`]), up to the agent's [`Kind::End`].
 //! - [`Job::Freeze`]: nothing, until the host hangs up.
 //! - [`Job::Exec`], [`Job::CopyIn`], [`Job::CopyOut`] and [`Job::Update`]: frames both ways,
 //!   up to the agent's [`Kind::End`]. The host calls a job off by hanging up.
@@ -87,6 +90,61 @@ pub enum Job {
     Mount {
         mounts: Vec<Mount>,
     },
+    /// What the parts of the desktop are, as the guest's accessibility tells: a
+    /// [`Tree`](crate::desktop::Tree) as JSON in the job's output. An agent from before this job
+    /// doesn't know it, and the host says that the tools are to be updated.
+    Elements(Elements),
+    /// Does something to one part of the desktop that an [`Elements`] answer named.
+    Act(Act),
+    /// Says whether the agent may read the desktop, and asks the guest's user for what is
+    /// missing: a [`Trusted`](crate::desktop::Trusted) as JSON in the job's output.
+    Trust(Trust),
+}
+
+/// A request for [`Job::Elements`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Elements {
+    /// The account whose desktop it is: the one that is logged in at the guest's screen.
+    pub user: String,
+    /// Only the applications with this in their name, in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Only the application in front, which is quick to ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub front: bool,
+}
+
+/// What [`Job::Act`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Do {
+    /// Presses a button, or whatever takes a plain click.
+    Press,
+    /// Gives the keyboard to the part.
+    Focus,
+    /// Replaces what a text field holds.
+    Set,
+}
+
+/// A request for [`Job::Act`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Act {
+    pub user: String,
+    /// The part's `id` in the [`Elements`] answer that named it.
+    pub key: String,
+    pub action: Do,
+    /// What [`Do::Set`] puts in the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// A request for [`Job::Trust`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trust {
+    pub user: String,
+    /// Ask the user for what is missing, where the system asks for it in a window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt: bool,
 }
 
 /// A virtio-fs device of the guest, mounted at a path.

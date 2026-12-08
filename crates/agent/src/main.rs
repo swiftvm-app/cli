@@ -18,6 +18,7 @@ mod account;
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "windows/arguments.rs"]
 mod arguments;
+mod desktop;
 mod frames;
 #[cfg(unix)]
 mod freeze;

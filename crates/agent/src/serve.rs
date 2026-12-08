@@ -119,6 +119,7 @@ impl Agent {
             Job::CopyIn { path, user } => job::run_self(stream, &self.program, &["unpack", &path], user),
             Job::CopyOut { path, user } => job::run_self(stream, &self.program, &["pack", &path], user),
             Job::Tunnel { port } => tunnel(stream, port),
+            job @ (Job::Elements(_) | Job::Act(_) | Job::Trust(_)) => crate::desktop::run(stream, job),
             Job::Update { size } => self.update(stream, size),
             #[cfg(unix)]
             Job::Freeze { seconds } => freeze::run(stream, seconds),
