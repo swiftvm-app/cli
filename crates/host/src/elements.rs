@@ -598,7 +598,7 @@ impl<'a> Desktop<'a> {
     }
 
     const SHOWN_STATES: &'static [&'static str] = &[
-        "focused", "selected", "checked", "disabled", "expanded", "pressed",
+        "focused", "selected", "checked", "disabled", "expanded", "pressed", "secure",
     ];
 
     fn entry(part: &Part, application: &str, frame: Option<Rect>, depth: u32) -> Option<Entry> {
@@ -608,11 +608,8 @@ impl<'a> Desktop<'a> {
             .as_deref()
             .or(part.description.as_deref())
             .and_then(|name| present(name, 120));
-        let mut value = part
-            .value
-            .as_deref()
-            .and_then(|value| present(value, 240))
-            .filter(|value| Some(value) != name.as_ref());
+        let mut value = part.value.as_deref().and_then(|value| present(value, 240));
+        let same_as_name = value.is_some() && value == name;
         let mut states: Vec<String> = part
             .states
             .iter()
@@ -644,6 +641,10 @@ impl<'a> Desktop<'a> {
         } else {
             return None;
         };
+        // What a field holds is kept when it is what the field is called too, to read it back.
+        if same_as_name && role != "textfield" {
+            value = None;
+        }
         // Nameless parts are only worth a line if they can be used.
         let worth =
             name.is_some() || value.is_some() || identifier.is_some() || INTERACTIVE.contains(&role.as_str());

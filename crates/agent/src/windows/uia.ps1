@@ -138,7 +138,7 @@ namespace Svm
                 AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
                 AutomationElement.IsEnabledProperty, AutomationElement.HasKeyboardFocusProperty, AutomationElement.IsOffscreenProperty,
                 AutomationElement.HelpTextProperty, AutomationElement.IsValuePatternAvailableProperty,
-                AutomationElement.IsRangeValuePatternAvailableProperty,
+                AutomationElement.IsRangeValuePatternAvailableProperty, AutomationElement.IsPasswordProperty,
                 ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty, RangeValuePattern.ValueProperty,
                 TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty,
                 ExpandCollapsePattern.ExpandCollapseStateProperty);
@@ -391,6 +391,7 @@ namespace Svm
                 }
                 node.Value = Shown(value, ValueLimit);
 
+                if (Equals(element.GetCachedPropertyValue(AutomationElement.IsPasswordProperty), true)) node.States.Add("secure");
                 if (Equals(element.GetCachedPropertyValue(AutomationElement.HasKeyboardFocusProperty), true)) node.States.Add("focused");
                 if (Equals(element.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true), true)) node.States.Add("selected");
                 if (Equals(element.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true), ToggleState.On)) node.States.Add("checked");
@@ -721,6 +722,8 @@ namespace Svm
                     if (value.Current.IsReadOnly) throw new InvalidOperationException("It is read-only.");
                     try { element.SetFocus(); } catch (Exception) { }
                     value.SetValue(text ?? "");
+                    // A password isn't read back: it says nothing of what it holds.
+                    if (element.Current.IsPassword) break;
                     var now = value.Current.Value ?? "";
                     // Some fields take the text and leave it as it was; the line ends of a field may differ.
                     if (now.Replace("\r\n", "\n").Replace("\r", "\n") != (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n"))

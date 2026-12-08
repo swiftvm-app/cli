@@ -104,9 +104,12 @@ class Reader:
         if description:
             entry["description"] = description[:MAX_TEXT]
         value = self.value(node)
-        if value not in (None, "", name):
+        # What a field holds is kept when it is what the field is called too, to read it back.
+        if value not in (None, "") and (value != name or states.contains(Atspi.StateType.EDITABLE)):
             entry["value"] = value
         named = [state.lower() for state in STATES if states.contains(getattr(Atspi.StateType, state))]
+        if entry["role"] == "password text":
+            named.append("secure")
         if self.has_actions(node) and not states.contains(Atspi.StateType.SENSITIVE):
             named.append("disabled")
         if named:
@@ -242,7 +245,8 @@ class Reader:
             if not editable.set_text_contents(text):
                 fail("%s didn't take the text." % what)
             reader = node.get_text_iface()
-            if reader is not None:
+            # A password is shown as dots, which isn't what was set.
+            if reader is not None and node.get_role_name() != "password text":
                 held = Atspi.Text.get_text(reader, 0, Atspi.Text.get_character_count(reader))
                 if held != text:
                     fail("%s didn't keep the text: it holds %s." % (what, json.dumps(held[:64])))

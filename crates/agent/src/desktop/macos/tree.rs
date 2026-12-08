@@ -166,8 +166,14 @@ impl Facts {
         if self.is_text() {
             states.push("editable");
         }
+        if self.subrole.as_deref() == Some("AXSecureTextField") {
+            states.push("secure");
+        }
         let value = match value {
-            Some(Value::Text(text)) if !text.is_empty() && Some(&text) != name.as_ref() => {
+            // What a field holds is kept when it is what the field is called too, to read it back.
+            Some(Value::Text(text))
+                if !text.is_empty() && (self.is_text() || Some(&text) != name.as_ref()) =>
+            {
                 Some(shorten(&text))
             }
             Some(Value::Number(number)) => Some(number_text(number)),

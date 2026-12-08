@@ -38,6 +38,28 @@ struct Kept {
     focused: Option<(String, u64)>,
 }
 
+/// Whether an element is one that a person types into, which is what `set` falls back to where
+/// the guest's own way doesn't take the text.
+fn is_field(entry: &Entry) -> bool {
+    entry.role == "textfield" && !entry.states.iter().any(|state| state == "disabled")
+}
+
+/// What to say where a field that was typed into holds something else than the text, which is
+/// compared as the look shows both: on one line, as a look is long enough to hold it.
+fn unkept(held: &str, text: &str) -> Option<Error> {
+    let shown =
+        |text: &str| crate::elements::shown_line(&text.replace("\r\n", "\n").replace('\r', "\n"), 240);
+    (shown(held) != shown(text)).then(|| {
+        Error::new(
+            ErrorCode::Guest,
+            format!(
+                "The field was typed into, and holds “{}” instead of what was asked for.",
+                crate::elements::shown_line(held, 60)
+            ),
+        )
+    })
+}
+
 /// How long a part that was given the keyboard is still the one a Return is meant for.
 const FOCUS_KEPT: Duration = Duration::from_secs(60);
 
@@ -387,7 +409,10 @@ impl Session<'_> {
                 "That was read off the screen's pixels, and nothing in the guest tells what it is, so there is no field to set: click on it and type instead.",
             ));
         };
-        let had_value = entry.value.is_some();
+        // Only a field is typed into: a button or a link that takes no text must not be pressed
+        // and then written over what is selected.
+        let field = is_field(entry);
+        let secret = entry.states.iter().any(|state| state == "secure");
         match self.link.job(Job::Act(Act {
             user: self.link.user.clone(),
             key,
@@ -399,7 +424,7 @@ impl Session<'_> {
                 return Ok(Acted::of(&located));
             }
             // It doesn't take a value that way: a person would type it.
-            Err(error) if error.code == ErrorCode::Unsupported && located.place.is_some() => {}
+            Err(error) if error.code == ErrorCode::Unsupported && located.place.is_some() && field => {}
             Err(error) => return Err(error),
         }
         self.focus(target)?;
@@ -416,26 +441,20 @@ impl Session<'_> {
             self.link.host.type_text(&self.link.name, text)?;
         }
         self.acted();
-        // Confirmed by reading it again, where it says what it holds.
+        // Confirmed by reading it again, where it says what it holds: not a password's, which
+        // says dots, and not where it can't be found again, which doesn't undo what was typed.
         if let Some(number) = located.number
+            && !secret
             && text.chars().count() < 150
         {
             std::thread::sleep(Duration::from_millis(400));
-            let again = self.locate(&Target::Number(number))?;
-            if let Some(entry) = again.entry.as_ref()
-                && (had_value || entry.states.iter().any(|state| state == "editable"))
+            if let Ok(again) = self.locate(&Target::Number(number))
+                && let Some(entry) = again.entry.as_ref()
+                && entry.role == "textfield"
+                && !entry.states.iter().any(|state| state == "secure")
+                && let Some(error) = unkept(entry.value.as_deref().unwrap_or_default(), text)
             {
-                let held = entry.value.clone().unwrap_or_default();
-                let same = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
-                if same(&held) != same(text) {
-                    return Err(Error::new(
-                        ErrorCode::Guest,
-                        format!(
-                            "The field was typed into, and holds “{}” instead of what was asked for.",
-                            crate::elements::shown_line(&held, 60)
-                        ),
-                    ));
-                }
+                return Err(error);
             }
         }
         Ok(Acted::of(&located))
@@ -490,5 +509,46 @@ impl Session<'_> {
                 format!("The guest's answer couldn't be read: {error}."),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(role: &str, states: &[&str]) -> Entry {
+        Entry {
+            application: "App".into(),
+            role: role.into(),
+            name: Some("Thing".into()),
+            value: None,
+            states: states.iter().map(|state| state.to_string()).collect(),
+            frame: None,
+            key: Some("k".into()),
+            identifier: None,
+            depth: 0,
+            holder: None,
+        }
+    }
+
+    #[test]
+    fn only_a_field_that_can_be_written_in_is_typed_into() {
+        assert!(is_field(&entry("textfield", &[])));
+        assert!(is_field(&entry("textfield", &["focused", "secure"])));
+        assert!(!is_field(&entry("textfield", &["disabled"])));
+        for role in [
+            "button", "link", "menuitem", "combobox", "checkbox", "text", "toggle",
+        ] {
+            assert!(!is_field(&entry(role, &[])), "{role}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_read_back_as_a_look_shows_it() {
+        assert!(unkept("one\ntwo", "one\r\ntwo").is_none());
+        assert!(unkept("  padded ", "padded").is_none());
+        assert!(unkept("", "").is_none());
+        assert!(unkept("old", "new").is_some());
+        assert!(unkept("", "new").is_some());
     }
 }

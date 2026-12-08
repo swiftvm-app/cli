@@ -42,7 +42,7 @@ pub struct Part {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     /// Among `active` (an application, or a window, that is in front), `focused`, `selected`,
-    /// `checked`, `disabled`, `expanded`, `pressed` and `editable`.
+    /// `checked`, `disabled`, `expanded`, `pressed`, `editable` and `secure` (a password's field).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
     /// Its left, top, width and height in points. Left out when the guest doesn't say where it

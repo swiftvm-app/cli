@@ -618,3 +618,31 @@ fn the_parts_are_not_read_while_the_screen_moves() {
         .unwrap();
     assert!(!waited.met);
 }
+
+#[test]
+fn a_field_keeps_its_value_when_it_is_what_it_is_called_and_a_button_does_not() {
+    let mut field = part("AXTextField", "Name", [100, 200, 200, 24]);
+    field.value = Some("Name".into());
+    let mut button = part("AXButton", "Save", [100, 100, 80, 24]);
+    button.value = Some("Save".into());
+    let mut secret = part("AXTextField", "Password", [100, 300, 200, 24]);
+    secret.states = vec!["secure".into()];
+    let mut fake = Fake::new(tree(vec![button, field, secret]));
+    let found = look(&mut fake, &mut Look::default());
+    let entry = |role: &str| {
+        &found
+            .elements
+            .iter()
+            .find(|line| line.entry.role == role)
+            .unwrap()
+            .entry
+    };
+    assert_eq!(entry("button").value, None);
+    assert_eq!(entry("textfield").value.as_deref(), Some("Name"));
+    assert!(
+        found
+            .elements
+            .iter()
+            .any(|line| line.entry.states.contains(&"secure".to_string()))
+    );
+}
