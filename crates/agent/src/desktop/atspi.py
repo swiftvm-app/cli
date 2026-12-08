@@ -165,8 +165,9 @@ class Reader:
         active = [item for item in found if self.is_active(item[0]) and (item[0].get_name() or "").lower() not in BACKDROPS]
         applications = []
         for application, identifier in found:
+            deep = not front or not active or any(application is other[0] for other in active)
+            before = self.truncated
             try:
-                deep = not front or not active or any(application is other[0] for other in active)
                 entry = self.describe(application, identifier, MAX_DEPTH if deep else 0, 0)
             except Exception:
                 self.truncated = True
@@ -174,7 +175,9 @@ class Reader:
             if entry is None:
                 continue
             if not deep:
+                # Only told by its name: what it holds wasn't asked for.
                 entry.pop("children", None)
+                self.truncated = before
             if self.is_active(application):
                 entry.setdefault("states", []).append("active")
             applications.append(entry)

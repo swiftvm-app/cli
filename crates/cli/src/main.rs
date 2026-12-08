@@ -7,6 +7,7 @@ mod guest;
 mod help;
 mod image;
 mod mcp;
+mod screen;
 mod ui;
 mod watch;
 
@@ -510,10 +511,8 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             return guest::run(command, words, json);
         }
         "disk" => return disk::run(words, json),
-        "vnc" | "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" | "open"
-        | "clipboard" => {
-            return desktop::run(command, words, json);
-        }
+        "vnc" => return desktop::run(command, words, json),
+        command if screen::COMMANDS.contains(&command) => return screen::run(command, words, json),
         "mcp" => return mcp::run(words),
         "watch" => return watch::run(words, json),
         _ => Err(invalid(format!(

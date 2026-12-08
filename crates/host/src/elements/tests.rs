@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use proto::desktop::{Part, Tree};
 
@@ -42,6 +43,9 @@ fn tree(children: Vec<Part>) -> Tree {
 struct Fake {
     tree: Rc<RefCell<Tree>>,
     ocr: Rc<RefCell<Option<Vec<OcrLine>>>>,
+    /// What the pixels are: changes while a test says the screen moves.
+    pixels: Rc<RefCell<u64>>,
+    moving: Rc<RefCell<bool>>,
 }
 
 impl Fake {
@@ -49,6 +53,8 @@ impl Fake {
         Self {
             tree: Rc::new(RefCell::new(tree)),
             ocr: Rc::new(RefCell::new(Some(Vec::new()))),
+            pixels: Rc::new(RefCell::new(1)),
+            moving: Rc::new(RefCell::new(false)),
         }
     }
     fn show(&self, tree: Tree) {
@@ -72,6 +78,12 @@ impl Source for Fake {
             tree: Some(self.tree.borrow().clone()),
             problem: None,
         })
+    }
+    fn sample(&mut self) -> Result<Option<u64>> {
+        if *self.moving.borrow() {
+            *self.pixels.borrow_mut() += 1;
+        }
+        Ok(Some(*self.pixels.borrow()))
     }
     fn ocr(&mut self, _area: Option<Rect>) -> Option<Vec<OcrLine>> {
         self.ocr.borrow().clone()
@@ -464,4 +476,145 @@ fn the_screen_in_points_is_its_pixels_over_the_scale() {
         scale: 1.0,
     };
     assert_eq!(plain.points(), Rect::new(0, 0, 1280, 800));
+}
+
+const SHORT: Duration = Duration::from_millis(900);
+
+#[test]
+fn waiting_for_an_id_to_show_and_to_go() {
+    let mut fake = Fake::new(tree(vec![with_id(
+        part("AXButton", "Save", [100, 100, 80, 24]),
+        "save",
+    )]));
+    let mut state = Look::default();
+    let shown = state.until(&mut fake, &Wait::Id("save".into()), SHORT).unwrap();
+    assert!(shown.met, "{}", shown.message);
+    let missing = state
+        .until(&mut fake, &Wait::Id("Save".into()), Duration::from_millis(500))
+        .unwrap();
+    assert!(!missing.met, "an id is exact and case-sensitive");
+    assert!(missing.message.contains("Waited"));
+    let gone = state
+        .until(&mut fake, &Wait::IdGone("nothing".into()), SHORT)
+        .unwrap();
+    assert!(gone.met);
+    let kept = state
+        .until(
+            &mut fake,
+            &Wait::IdGone("save".into()),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    assert!(!kept.met);
+}
+
+#[test]
+fn waiting_for_a_text_looks_at_the_parts_and_at_the_pixels() {
+    let mut fake = Fake::new(buttons());
+    let mut state = Look::default();
+    assert!(
+        state
+            .until(&mut fake, &Wait::Text("cancel".into()), SHORT)
+            .unwrap()
+            .met
+    );
+    assert!(
+        !state
+            .until(&mut fake, &Wait::Text("Done".into()), Duration::from_millis(500))
+            .unwrap()
+            .met
+    );
+    *fake.ocr.borrow_mut() = Some(vec![OcrLine {
+        text: "All done".into(),
+        frame: Rect::new(0, 0, 50, 10),
+    }]);
+    assert!(
+        state
+            .until(&mut fake, &Wait::Text("done".into()), Duration::from_secs(3))
+            .unwrap()
+            .met
+    );
+    assert!(
+        !state
+            .until(&mut fake, &Wait::Gone("Save".into()), Duration::from_millis(500))
+            .unwrap()
+            .met
+    );
+    assert!(
+        state
+            .until(
+                &mut fake,
+                &Wait::Gone("nothing like it".into()),
+                Duration::from_secs(3)
+            )
+            .unwrap()
+            .met
+    );
+}
+
+#[test]
+fn nothing_is_gone_when_nothing_can_be_read() {
+    let fake = Fake::new(Tree::default());
+    *fake.ocr.borrow_mut() = None;
+    let mut state = Look::default();
+    let reading = Fake { ..fake.clone() };
+    struct Blind(Fake);
+    impl Source for Blind {
+        fn screen(&mut self) -> Result<Screen> {
+            self.0.screen()
+        }
+        fn settle(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, _: Scope, _: Option<&str>) -> Result<Reading> {
+            Ok(Reading {
+                tree: None,
+                problem: Some("no".into()),
+            })
+        }
+        fn sample(&mut self) -> Result<Option<u64>> {
+            self.0.sample()
+        }
+        fn ocr(&mut self, _: Option<Rect>) -> Option<Vec<OcrLine>> {
+            None
+        }
+    }
+    let mut blind = Blind(reading);
+    let waited = state
+        .until(&mut blind, &Wait::Gone("Save".into()), Duration::from_millis(700))
+        .unwrap();
+    assert!(!waited.met);
+}
+
+#[test]
+fn waiting_for_the_screen_to_settle() {
+    let mut fake = Fake::new(buttons());
+    let mut state = Look::default();
+    let waited = state
+        .until(&mut fake, &Wait::Settle, Duration::from_secs(3))
+        .unwrap();
+    assert!(
+        waited.met && waited.took >= Duration::from_millis(400),
+        "{waited:?}"
+    );
+    // A screen that never stops is no failure.
+    *fake.moving.borrow_mut() = true;
+    let waited = state
+        .until(&mut fake, &Wait::Settle, Duration::from_millis(600))
+        .unwrap();
+    assert!(
+        waited.met && waited.message.contains("still changing"),
+        "{waited:?}"
+    );
+}
+
+#[test]
+fn the_parts_are_not_read_while_the_screen_moves() {
+    let mut fake = Fake::new(buttons());
+    *fake.moving.borrow_mut() = true;
+    let mut state = Look::default();
+    let waited = state
+        .until(&mut fake, &Wait::Text("save".into()), Duration::from_millis(600))
+        .unwrap();
+    assert!(!waited.met);
 }

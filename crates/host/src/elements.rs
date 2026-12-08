@@ -8,6 +8,7 @@
 //! last look is a value that is kept between commands ([`Look`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use proto::desktop::{Part, Tree};
 use serde::{Deserialize, Serialize};
@@ -220,6 +221,7 @@ const ROLE_NAMES: &[(&str, &str)] = &[
     ("disclosuretriangle", "button"),
     // Menus and lists
     ("menuitem", "menuitem"),
+    ("menu", "menu"),
     ("menubaritem", "menu"),
     ("pagetab", "tab"),
     ("tabitem", "tab"),
@@ -350,15 +352,29 @@ fn is_window(role: &str) -> bool {
     matches!(role_shown(role).as_deref(), Some("window" | "dialog"))
 }
 
-/// The desktop's own: they are always there, and not what anyone is working in.
+/// The desktop's own: they are always there, and not what anyone is working in. A window
+/// manager or a panel may say that it is the application in front, when nothing else is.
 const SHELLS: &[&str] = &[
     "dock",
     "gnome-shell",
     "gjs",
     "plasmashell",
     "xfce4-panel",
+    "xfce4-session",
+    "xfce4-notifyd",
+    "xfce4-screensaver",
+    "xfce4-power-manager",
+    "xfwm4",
+    "xfsettingsd",
     "xfdesktop",
+    "wrapper-2.0",
+    "polkit-mate-authentication-agent-1",
+    "nm-applet",
+    "evolution-alarm-notify",
     "cinnamon",
+    "mutter",
+    "kwin_x11",
+    "kwin_wayland",
     "taskbar",
     "desktop",
     "explorer",
@@ -369,9 +385,10 @@ const SHELLS: &[&str] = &[
     "windowmanager",
     "loginwindow",
     "spotlight",
+    "shellhost",
+    "searchhost",
+    "startmenuexperiencehost",
 ];
-/// What is behind every window. It may say it is the one in front, while nothing else is.
-const BACKDROPS: &[&str] = &["gjs", "xfdesktop", "desktop"];
 
 fn lower(name: &Option<String>) -> String {
     name.as_deref().unwrap_or("").to_lowercase()
@@ -396,17 +413,26 @@ impl<'a> Desktop<'a> {
                 .any(|child| child.states.iter().any(|state| state == "active"))
     }
 
+    fn is_shell(part: &Part) -> bool {
+        SHELLS.contains(&lower(&part.name).as_str())
+    }
+
+    fn has_windows(part: &Part) -> bool {
+        part.children.iter().any(|child| is_window(&child.role))
+    }
+
     /// The application that is in front.
     fn front(&self) -> Option<&'a Part> {
         let applications = &self.tree.applications;
         applications
             .iter()
-            .find(|part| Self::is_active(part) && !BACKDROPS.contains(&lower(&part.name).as_str()))
+            .find(|part| Self::is_active(part) && !Self::is_shell(part))
             .or_else(|| {
                 applications
                     .iter()
-                    .find(|part| !SHELLS.contains(&lower(&part.name).as_str()))
+                    .find(|part| !Self::is_shell(part) && Self::has_windows(part))
             })
+            .or_else(|| applications.iter().find(|part| Self::is_active(part)))
             .or_else(|| applications.first())
     }
 
@@ -418,12 +444,17 @@ impl<'a> Desktop<'a> {
 
     /// The names of the applications, the one in front first.
     pub fn application_names(&self) -> Vec<String> {
-        let names: Vec<String> = self
+        let mut names: Vec<String> = Vec::new();
+        for name in self
             .tree
             .applications
             .iter()
             .filter_map(|part| Self::shown_name(&part.name))
-            .collect();
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         match self.front_name() {
             Some(front) => {
                 let rest = names.iter().filter(|name| **name != front).cloned();
@@ -439,18 +470,29 @@ impl<'a> Desktop<'a> {
 
     /// What to show: every application, those with `named` in their name, or the one in front.
     pub fn entries(&self, screen: Rect, all: bool, named: Option<&str>) -> Vec<Entry> {
-        let chosen: Vec<&Part> = if let Some(named) = named {
+        let every = || self.tree.applications.iter().collect::<Vec<_>>();
+        if let Some(named) = named {
             let named = named.to_lowercase();
-            self.tree
+            let chosen = self
+                .tree
                 .applications
                 .iter()
                 .filter(|part| lower(&part.name).contains(&named))
-                .collect()
-        } else if all {
-            self.tree.applications.iter().collect()
-        } else {
-            self.front().into_iter().collect()
-        };
+                .collect();
+            return Self::collect(chosen, screen);
+        }
+        if all {
+            return Self::collect(every(), screen);
+        }
+        let in_front = Self::collect(self.front().into_iter().collect(), screen);
+        if in_front.is_empty() {
+            // With nothing in front, the desktop's own is what there is: a panel, a dock.
+            return Self::collect(every(), screen);
+        }
+        in_front
+    }
+
+    fn collect(chosen: Vec<&Part>, screen: Rect) -> Vec<Entry> {
         let mut entries = Vec::new();
         for application in chosen {
             let name = Self::shown_name(&application.name).unwrap_or_default();
@@ -769,6 +811,8 @@ pub trait Source {
     /// Waits for the screen to settle if it was worked a moment ago, for a second at most.
     fn settle(&mut self) -> Result<()>;
     fn read(&mut self, scope: Scope, app: Option<&str>) -> Result<Reading>;
+    /// A number that is the same for the same pixels, or `None` while the guest shows nothing.
+    fn sample(&mut self) -> Result<Option<u64>>;
     /// What is written on the screen, or `None` if that couldn't be read: which isn't the same
     /// as nothing being written there.
     fn ocr(&mut self, area: Option<Rect>) -> Option<Vec<OcrLine>>;
@@ -831,7 +875,7 @@ pub struct Look {
 }
 
 /// What a look is of: the options of the command.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LookOptions {
     pub application: Option<String>,
     pub all: bool,
@@ -996,6 +1040,7 @@ impl Look {
                     )));
                 }
                 Ok(Located {
+                    number: None,
                     place: Some((*x, *y)),
                     entry: None,
                 })
@@ -1009,20 +1054,23 @@ impl Look {
                 })?;
                 let entry = self.refreshed(source, known, *number)?;
                 Ok(Located {
+                    number: Some(*number),
                     place: entry.frame.map(|frame| frame.middle()),
                     entry: Some(entry),
                 })
             }
             Target::Text(text) => {
-                let entry = self.find(source, text)?;
+                let (number, entry) = self.find(source, text)?;
                 Ok(Located {
+                    number: Some(number),
                     place: entry.frame.map(|frame| frame.middle()),
                     entry: Some(entry),
                 })
             }
             Target::Id(id) => {
-                let entry = self.find_identifier(source, id)?;
+                let (number, entry) = self.find_identifier(source, id)?;
                 Ok(Located {
+                    number: Some(number),
                     place: entry.frame.map(|frame| frame.middle()),
                     entry: Some(entry),
                 })
@@ -1129,7 +1177,7 @@ impl Look {
 
     /// The one thing on the screen that says `text`. Looks at what the guest tools tell first and
     /// at the pixels after that. Several things that say it are for whoever asked to tell apart.
-    fn find(&mut self, source: &mut dyn Source, text: &str) -> Result<Entry> {
+    fn find(&mut self, source: &mut dyn Source, text: &str) -> Result<(u32, Entry)> {
         source.settle()?;
         let screen = source.screen()?.points();
         // Mostly it is in the application in front, and that is quick to ask.
@@ -1170,7 +1218,7 @@ impl Look {
     }
 
     /// An author id is exact, across all applications, and is never guessed from text or pixels.
-    fn find_identifier(&mut self, source: &mut dyn Source, id: &str) -> Result<Entry> {
+    fn find_identifier(&mut self, source: &mut dyn Source, id: &str) -> Result<(u32, Entry)> {
         source.settle()?;
         let screen = source.screen()?.points();
         let reading = source.read(Scope::All, None)?;
@@ -1204,7 +1252,8 @@ impl Look {
                         ),
                     ));
                 }
-                Ok(matches[0].clone())
+                let chosen = matches[0].clone();
+                Ok(self.assign(&entries, &chosen))
             }
             _ => {
                 let numbered = self.numbering.number(&entries);
@@ -1227,14 +1276,14 @@ impl Look {
 
     /// The one of `entries` that says `text`: exact before partial, and what takes a click before
     /// what only says so. Several that remain are an error that lists their numbers.
-    fn choose(&mut self, text: &str, entries: &[Entry]) -> Result<Option<Entry>> {
+    fn choose(&mut self, text: &str, entries: &[Entry]) -> Result<Option<(u32, Entry)>> {
         for exactly in [true, false] {
             let matches: Vec<&Entry> = entries.iter().filter(|entry| entry.says(text, exactly)).collect();
             if matches.is_empty() {
                 continue;
             }
             if matches.len() == 1 {
-                return Ok(Some(matches[0].clone()));
+                return Ok(Some(self.assign(entries, matches[0])));
             }
             let usable: Vec<&Entry> = matches
                 .iter()
@@ -1242,13 +1291,13 @@ impl Look {
                 .filter(|entry| entry.is_interactive())
                 .collect();
             if usable.len() == 1 {
-                return Ok(Some(usable[0].clone()));
+                return Ok(Some(self.assign(entries, usable[0])));
             }
             let candidates = if usable.is_empty() { &matches } else { &usable };
             // A box and the field inside it, saying the same, are one thing to whoever asks: the
             // innermost.
             if let Some(inner) = innermost(candidates) {
-                return Ok(Some(inner.clone()));
+                return Ok(Some(self.assign(entries, inner)));
             }
             let numbered = self.numbering.number(entries);
             let listed: Vec<String> = candidates
@@ -1279,6 +1328,19 @@ impl Look {
             ));
         }
         Ok(None)
+    }
+
+    /// Numbers `entries`, remembers them as what a number means, and says which number `chosen`
+    /// of them has, with it.
+    fn assign(&mut self, entries: &[Entry], chosen: &Entry) -> (u32, Entry) {
+        let numbered = self.numbering.number(entries);
+        let number = numbered
+            .iter()
+            .find(|(_, entry)| entry == chosen)
+            .map(|(number, _)| *number)
+            .expect("the chosen one is among the entries");
+        self.table.extend(numbered);
+        (number, chosen.clone())
     }
 
     /// The elements of the last look, which a command may name by their numbers.
@@ -1314,26 +1376,16 @@ fn innermost<'a>(entries: &[&'a Entry]) -> Option<&'a Entry> {
 /// Where a target is now, and what it is.
 #[derive(Debug, Clone)]
 pub struct Located {
+    /// Its number in the last look, for what is an element.
+    pub number: Option<u32>,
     /// Its middle in points, or `None` for an element that has no place on the screen.
     pub place: Option<(f64, f64)>,
     pub entry: Option<Entry>,
 }
 
-/// Why waiting on the screen ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Said {
-    /// Whether any of `entries` says `text`, as a wait for it to show or go asks.
-    Yes,
-    No,
-}
-
 /// Whether anything of `entries` says `text`, in part and in any case.
-pub fn is_said(entries: &[Entry], text: &str) -> Said {
-    if entries.iter().any(|entry| entry.says(text, false)) {
-        Said::Yes
-    } else {
-        Said::No
-    }
+pub fn is_said(entries: &[Entry], text: &str) -> bool {
+    entries.iter().any(|entry| entry.says(text, false))
 }
 
 /// Whether an element of `entries` has the author's `id`.
@@ -1341,6 +1393,204 @@ pub fn has_id(entries: &[Entry], id: &str) -> bool {
     entries
         .iter()
         .any(|entry| entry.identifier.as_deref() == Some(id))
+}
+
+/// What to wait for on a screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wait {
+    /// For what moves on it to stop.
+    Settle,
+    /// For a text to show, in part and in any case.
+    Text(String),
+    /// For a text to go.
+    Gone(String),
+    /// For an id to show, exactly.
+    Id(String),
+    /// For an id to go.
+    IdGone(String),
+}
+
+impl Wait {
+    /// What is waited for, as a phrase: "“Done” to show".
+    pub fn describe(&self) -> String {
+        match self {
+            Wait::Settle => "the screen to settle".into(),
+            Wait::Text(text) => format!("“{}” to show", shown_line(text, 120)),
+            Wait::Gone(text) => format!("“{}” to go", shown_line(text, 120)),
+            Wait::Id(id) => format!("the id “{}” to show", shown_line(id, 240)),
+            Wait::IdGone(id) => format!("the id “{}” to go", shown_line(id, 240)),
+        }
+    }
+
+    /// How long to wait when no one says.
+    pub fn default_timeout(&self) -> Duration {
+        match self {
+            Wait::Settle => Duration::from_secs(10),
+            _ => Duration::from_secs(30),
+        }
+    }
+}
+
+/// How a wait on the screen ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waited {
+    /// What was waited for happened. A screen that never settles is no failure, and is met.
+    pub met: bool,
+    pub took: Duration,
+    /// What happened, as a sentence.
+    pub message: String,
+}
+
+/// The screen is called quiet after this long without a change of a pixel.
+const QUIET: Duration = Duration::from_millis(120);
+/// A screen that has been quiet this long has settled.
+const SETTLED: Duration = Duration::from_millis(400);
+/// The parts of a screen are read this often at most, and its pixels for text this often.
+const TREE_EVERY: Duration = Duration::from_millis(200);
+const PIXELS_EVERY: Duration = Duration::from_secs(1);
+/// The longest that anyone may wait.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
+impl Look {
+    /// Waits for `wait` on the screen, `timeout` at most.
+    ///
+    /// While the screen moves only its pixels are read, which nothing in the guest knows of: asking
+    /// a desktop for its parts while it changes is what brings some of them down. The parts are
+    /// read once the screen is quiet, and an id is polled, as it can change without any pixel
+    /// doing so.
+    pub fn until(&mut self, source: &mut dyn Source, wait: &Wait, timeout: Duration) -> Result<Waited> {
+        let timeout = timeout.min(LONGEST_WAIT);
+        let start = Instant::now();
+        let took = |start: Instant| start.elapsed();
+        let waits_for_id = matches!(wait, Wait::Id(_) | Wait::IdGone(_));
+        let mut last_sample: Option<u64> = None;
+        let mut quiet_since = start;
+        // What changed since the parts and the pixels were read.
+        let mut tree_old = true;
+        let mut pixels_old = true;
+        let mut last_tree: Option<Instant> = None;
+        let mut last_pixels: Option<Instant> = None;
+        let mut tree_entries: Vec<Entry> = Vec::new();
+        let mut pixel_entries: Vec<Entry> = Vec::new();
+        // Whether either could be read at all: not being able to read says nothing of what is there.
+        let (mut tree_known, mut pixels_known) = (false, false);
+        loop {
+            let sample = source.sample()?;
+            if sample.is_none() {
+                // A guest that is restarting has no picture for a while, and it comes back by itself.
+                last_sample = None;
+            } else if sample != last_sample {
+                last_sample = sample;
+                tree_old = true;
+                pixels_old = true;
+                quiet_since = Instant::now();
+            }
+            let quiet = last_sample.is_some() && quiet_since.elapsed() >= QUIET;
+            let mut result = None;
+            if *wait == Wait::Settle {
+                if last_sample.is_some() && quiet_since.elapsed() >= SETTLED {
+                    result = Some(("the screen settled".to_string(), true));
+                }
+            } else {
+                let reads_tree = quiet
+                    && (tree_old || waits_for_id)
+                    && last_tree.is_none_or(|at| at.elapsed() >= TREE_EVERY);
+                let reads_pixels = !waits_for_id
+                    && quiet
+                    && pixels_old
+                    && last_pixels.is_none_or(|at| at.elapsed() >= PIXELS_EVERY);
+                if reads_tree {
+                    tree_old = false;
+                    last_tree = Some(Instant::now());
+                    let screen = source.screen()?.points();
+                    let reading = source.read(Scope::All, None)?;
+                    tree_known = reading.tree.is_some();
+                    let truncated = reading.tree.as_ref().is_some_and(|tree| tree.truncated);
+                    tree_entries = reading
+                        .tree
+                        .as_ref()
+                        .map(|tree| Desktop::new(tree).entries(screen, true, None))
+                        .unwrap_or_default();
+                    match wait {
+                        Wait::Id(id) if has_id(&tree_entries, id) => {
+                            result = Some((format!("{} is on the screen", wait.describe_id()), true));
+                        }
+                        Wait::IdGone(id) if tree_known && !truncated && !has_id(&tree_entries, id) => {
+                            result = Some((format!("{} has gone", wait.describe_id()), true));
+                        }
+                        _ => {}
+                    }
+                }
+                if reads_pixels && result.is_none() {
+                    pixels_old = false;
+                    last_pixels = Some(Instant::now());
+                    let lines = source.ocr(None);
+                    pixels_known = lines.is_some();
+                    pixel_entries = merge_ocr(&lines.unwrap_or_default(), &[]);
+                }
+                if result.is_none() && (reads_tree || reads_pixels) {
+                    let said = |text: &str| is_said(&tree_entries, text) || is_said(&pixel_entries, text);
+                    match wait {
+                        Wait::Text(text) if said(text) => {
+                            result = Some((format!("“{}” is on the screen", shown_line(text, 120)), true));
+                        }
+                        // Gone is only gone when what can be read of this screen says so, and
+                        // something can be read.
+                        Wait::Gone(text)
+                            if quiet
+                                && !tree_old
+                                && !pixels_old
+                                && (tree_known || pixels_known)
+                                && !said(text) =>
+                        {
+                            result = Some((format!("“{}” has gone", shown_line(text, 120)), true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((message, met)) = result {
+                let took = took(start);
+                return Ok(Waited {
+                    met,
+                    took,
+                    message: format!("{message} after {}", seconds_text(took)),
+                });
+            }
+            if start.elapsed() >= timeout {
+                let took = took(start);
+                return Ok(if *wait == Wait::Settle {
+                    // A screen that keeps moving, such as a video, is no failure: waiting for it to
+                    // settle is only ever a courtesy.
+                    Waited {
+                        met: true,
+                        took,
+                        message: format!("the screen was still changing after {}", seconds_text(took)),
+                    }
+                } else {
+                    Waited {
+                        met: false,
+                        took,
+                        message: format!("Waited {} for {}.", seconds_text(timeout), wait.describe()),
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Wait {
+    fn describe_id(&self) -> String {
+        match self {
+            Wait::Id(id) | Wait::IdGone(id) => format!("id “{}”", shown_line(id, 240)),
+            _ => String::new(),
+        }
+    }
+}
+
+fn seconds_text(duration: Duration) -> String {
+    format!("{:.1} s", duration.as_secs_f64())
 }
 
 #[cfg(test)]

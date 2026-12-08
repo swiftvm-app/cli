@@ -90,6 +90,26 @@ pub struct Picture {
     pub png: Vec<u8>,
 }
 
+impl Picture {
+    /// The picture at one pixel for each point: what `look` lists places in. The same picture
+    /// if it has no more pixels than points, or isn't one that this program made.
+    pub fn in_points(&self) -> Picture {
+        if self.scale <= 1.0 {
+            return self.clone();
+        }
+        let Some((width, height, rgb)) = crate::png::decode(&self.png) else {
+            return self.clone();
+        };
+        let (width, height, rgb) = crate::png::shrunk(width, height, &rgb, self.scale);
+        Picture {
+            width,
+            height,
+            scale: 1.0,
+            png: crate::png::encode(width, height, &rgb),
+        }
+    }
+}
+
 fn pause(milliseconds: u32) -> Input {
     Input::Pause { milliseconds }
 }
@@ -365,17 +385,23 @@ impl Host {
 
     /// Waits until the screen has stopped changing, for `timeout` at most. Says whether it did.
     pub fn wait_for_screen(&self, name: &str, timeout: Duration) -> Result<bool> {
+        self.settle_screen(name, SETTLED, timeout)
+    }
+
+    /// Waits until the screen has stayed the same for `quiet`, for `timeout` at most. Says
+    /// whether it did.
+    pub fn settle_screen(&self, name: &str, quiet: Duration, timeout: Duration) -> Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut last = self.screenshot(name)?.png;
         let mut since = Instant::now();
         loop {
-            if since.elapsed() >= SETTLED {
+            if since.elapsed() >= quiet {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
                 return Ok(false);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(60));
             let now = self.screenshot(name)?.png;
             if now != last {
                 last = now;

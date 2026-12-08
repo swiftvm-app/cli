@@ -1,0 +1,387 @@
+//! Working a guest's screen by what is on it: a [`Session`] looks, finds what a target means,
+//! clicks, gives the keyboard, sets a field, and waits.
+//!
+//! What the last look numbered is kept between commands, in the runtime folder, so that `look`
+//! and `click 12` can be two commands. It is the machine's own: another machine has its own
+//! numbers.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use proto::agent::{Act, Do, Elements, Job, Trust};
+use proto::desktop::{Tree, Trusted};
+use serde::{Deserialize, Serialize};
+
+use crate::elements::{
+    Entry, Found, Located, Look, LookOptions, OcrLine, Reading, Rect, Scope, Screen, Source, Target, Wait,
+    Waited,
+};
+use crate::{Button, Direction, Error, ErrorCode, Host, Picture, Result, ocr};
+
+/// A screen that was worked this recently may still be moving, and is waited for before it is read.
+const RECENTLY: Duration = Duration::from_secs(3);
+/// How long it is waited for, and how still it must be.
+const PATIENCE: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_millis(120);
+
+/// What is kept of a machine between commands.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Kept {
+    look: Look,
+    /// When the screen was last worked, in milliseconds since 1970.
+    acted: Option<u64>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// A look as the command shows it.
+#[derive(Debug, Clone)]
+pub struct Looked {
+    pub found: Found,
+    /// The screen in points, and how many pixels make a point.
+    pub screen: Screen,
+    /// With the picture, when it was asked for.
+    pub picture: Option<Picture>,
+}
+
+/// What a command did to an element, or to a place.
+#[derive(Debug, Clone)]
+pub struct Acted {
+    pub number: Option<u32>,
+    pub entry: Option<Entry>,
+    /// Where it happened, in points: where it was clicked, or what was moved to.
+    pub place: Option<(f64, f64)>,
+}
+
+impl Acted {
+    fn of(located: &Located) -> Self {
+        Self {
+            number: located.number,
+            entry: located.entry.clone(),
+            place: located.place,
+        }
+    }
+}
+
+/// How `Look` reads a machine.
+struct Link<'a> {
+    host: &'a Host,
+    name: String,
+    user: String,
+    acted: Option<u64>,
+}
+
+impl Link<'_> {
+    fn was_acted_on(&self) -> bool {
+        self.acted
+            .is_some_and(|at| now_ms().saturating_sub(at) < RECENTLY.as_millis() as u64)
+    }
+
+    fn job(&self, job: Job) -> Result<Vec<u8>> {
+        self.host.desktop_job(&self.name, &job)
+    }
+}
+
+impl Source for Link<'_> {
+    fn screen(&mut self) -> Result<Screen> {
+        let size = self.host.screen_size(&self.name)?;
+        Ok(Screen {
+            width: size.width,
+            height: size.height,
+            scale: size.scale,
+        })
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        if self.was_acted_on() {
+            self.host.settle_screen(&self.name, QUIET, PATIENCE)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, scope: Scope, app: Option<&str>) -> Result<Reading> {
+        let job = Job::Elements(Elements {
+            user: self.user.clone(),
+            app: app.map(str::to_string),
+            front: scope == Scope::Front,
+        });
+        match self.job(job) {
+            Ok(said) => serde_json::from_slice::<Tree>(&said)
+                .map(|tree| Reading {
+                    tree: Some(tree),
+                    problem: None,
+                })
+                .map_err(|error| {
+                    Error::new(
+                        ErrorCode::Protocol,
+                        format!("The guest's answer about its screen couldn't be read: {error}."),
+                    )
+                }),
+            // What the guest can't say, its pixels may: it is a note, and no failure.
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::Guest | ErrorCode::Unsupported | ErrorCode::TimedOut
+                ) =>
+            {
+                Ok(Reading {
+                    tree: None,
+                    problem: Some(error.message),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn sample(&mut self) -> Result<Option<u64>> {
+        match self.host.screenshot(&self.name) {
+            Ok(picture) => {
+                // FNV-1a: the same pixels, the same number.
+                let mut hash = 0xcbf29ce484222325u64;
+                for byte in &picture.png {
+                    hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                }
+                Ok(Some(hash))
+            }
+            // A guest that is restarting has no picture for a while, and it comes back by itself.
+            Err(error) if matches!(error.code, ErrorCode::Engine | ErrorCode::Io | ErrorCode::Guest) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ocr(&mut self, area: Option<Rect>) -> Option<Vec<OcrLine>> {
+        let picture = self.host.screenshot(&self.name).ok()?;
+        let mut lines = ocr::lines(&picture)?;
+        if let Some(area) = area {
+            lines.retain(|line| {
+                let (x, y) = line.frame.middle();
+                (area.x as f64..=(area.x + area.width) as f64).contains(&x)
+                    && (area.y as f64..=(area.y + area.height) as f64).contains(&y)
+            });
+        }
+        Some(lines)
+    }
+}
+
+/// A machine's screen, as commands work it.
+pub struct Session<'a> {
+    link: Link<'a>,
+    look: Look,
+    file: PathBuf,
+}
+
+impl Host {
+    /// Starts working the screen of the machine called `name`. Fails if there is no such machine
+    /// or it isn't running.
+    pub fn session(&self, name: &str) -> Result<Session<'_>> {
+        let directory = self.store().find(name)?;
+        let config = crate::Config::load(&directory)?;
+        let identity = fs::metadata(&directory).map_or(0, |metadata| metadata.ino());
+        let file = crate::runtime_directory()?.join(format!(
+            "look-{}-{identity}.json",
+            directory
+                .file_name()
+                .map_or_else(|| name.to_string(), |name| name.to_string_lossy().into_owned())
+        ));
+        let kept: Kept = fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        // Looking asks the machine's process, which fails if there isn't one.
+        self.screen_size(name)?;
+        Ok(Session {
+            link: Link {
+                host: self,
+                name: name.to_string(),
+                user: config.user,
+                acted: kept.acted,
+            },
+            look: kept.look,
+            file,
+        })
+    }
+}
+
+impl Session<'_> {
+    /// What is kept, written down. Done by each command that changes it.
+    pub fn save(&self) {
+        let kept = Kept {
+            look: self.look.clone(),
+            acted: self.link.acted,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&kept) {
+            // Kept for the commands that follow: not being able to is no failure of this one.
+            _ = fs::write(&self.file, bytes);
+        }
+    }
+
+    fn acted(&mut self) {
+        self.link.acted = Some(now_ms());
+        self.save();
+    }
+
+    /// What is on the screen now, numbered. `picture` brings a picture of the screen with it.
+    pub fn look(&mut self, options: &LookOptions, picture: bool) -> Result<Looked> {
+        let found = self.look.look(&mut self.link, options)?;
+        let screen = self.link.screen()?;
+        let picture = if picture {
+            Some(self.link.host.screenshot(&self.link.name)?)
+        } else {
+            None
+        };
+        self.save();
+        Ok(Looked {
+            found,
+            screen,
+            picture,
+        })
+    }
+
+    /// Where `target` is now, and what it is.
+    pub fn locate(&mut self, target: &Target) -> Result<Located> {
+        let located = self.look.locate(&mut self.link, target);
+        self.save();
+        located
+    }
+
+    fn place_of(&self, located: &Located) -> Result<(f64, f64)> {
+        located.place.ok_or_else(|| {
+            let what = located.entry.as_ref().map_or(String::new(), |entry| {
+                format!(" {} “{}”", entry.role, entry.label().unwrap_or(""))
+            });
+            Error::new(
+                ErrorCode::Guest,
+                format!(
+                    "The{what} is on the screen, but the guest doesn't say where. Point at a place with x y."
+                ),
+            )
+        })
+    }
+
+    pub fn click(&mut self, target: &Target, button: Button, count: u32) -> Result<Acted> {
+        let located = self.locate(target)?;
+        let (x, y) = self.place_of(&located)?;
+        self.link.host.click(&self.link.name, x, y, button, count)?;
+        self.acted();
+        Ok(Acted::of(&located))
+    }
+
+    pub fn move_to(&mut self, target: &Target) -> Result<Acted> {
+        let located = self.locate(target)?;
+        let (x, y) = self.place_of(&located)?;
+        self.link.host.move_pointer(&self.link.name, x, y)?;
+        self.acted();
+        Ok(Acted::of(&located))
+    }
+
+    pub fn drag(&mut self, from: &Target, to: &Target, button: Button) -> Result<(Acted, Acted)> {
+        let start = self.locate(from)?;
+        let from_place = self.place_of(&start)?;
+        // Where it ends is found before anything is held down: a target that isn't there fails
+        // without a button pressed.
+        let end = self.locate(to)?;
+        let to_place = self.place_of(&end)?;
+        self.link
+            .host
+            .drag(&self.link.name, from_place, to_place, button)?;
+        self.acted();
+        Ok((Acted::of(&start), Acted::of(&end)))
+    }
+
+    pub fn scroll(&mut self, at: Option<&Target>, direction: Direction, notches: u32) -> Result<Acted> {
+        let located = match at {
+            Some(target) => Some(self.locate(target)?),
+            None => None,
+        };
+        let place = match &located {
+            Some(located) => Some(self.place_of(located)?),
+            None => None,
+        };
+        self.link
+            .host
+            .scroll(&self.link.name, place, direction, notches)?;
+        self.acted();
+        Ok(located.as_ref().map_or(
+            Acted {
+                number: None,
+                entry: None,
+                place: None,
+            },
+            Acted::of,
+        ))
+    }
+
+    /// Gives the keyboard to what `target` is: through the guest's accessibility where it can,
+    /// and by a click on it where it can't.
+    pub fn focus(&mut self, target: &Target) -> Result<Acted> {
+        let located = self.locate(target)?;
+        if let Some(key) = located.entry.as_ref().and_then(|entry| entry.key.clone()) {
+            match self.link.job(Job::Act(Act {
+                user: self.link.user.clone(),
+                key,
+                action: Do::Focus,
+                text: None,
+            })) {
+                Ok(_) => {
+                    self.acted();
+                    return Ok(Acted::of(&located));
+                }
+                // Not every part can be given the keyboard that way: a click on it does.
+                Err(error) if error.code == ErrorCode::Guest && located.place.is_some() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (x, y) = self.place_of(&located)?;
+        self.link.host.click(&self.link.name, x, y, Button::Left, 1)?;
+        self.acted();
+        Ok(Acted::of(&located))
+    }
+
+    /// Replaces what the field `target` is holds with `text`.
+    pub fn set(&mut self, target: &Target, text: &str) -> Result<Acted> {
+        let located = self.locate(target)?;
+        let Some(key) = located.entry.as_ref().and_then(|entry| entry.key.clone()) else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "That was read off the screen's pixels, and nothing in the guest tells what it is: click on it and type instead.",
+            ));
+        };
+        self.link.job(Job::Act(Act {
+            user: self.link.user.clone(),
+            key,
+            action: Do::Set,
+            text: Some(text.to_string()),
+        }))?;
+        self.acted();
+        Ok(Acted::of(&located))
+    }
+
+    /// Waits for `wait`, `timeout` at most.
+    pub fn until(&mut self, wait: &Wait, timeout: Duration) -> Result<Waited> {
+        let waited = self.look.until(&mut self.link, wait, timeout);
+        self.save();
+        waited
+    }
+
+    /// Whether the guest lets its agent read and work the desktop, and where it stands.
+    pub fn trust(&self, prompt: bool) -> Result<Trusted> {
+        let said = self.link.job(Job::Trust(Trust {
+            user: self.link.user.clone(),
+            prompt,
+        }))?;
+        serde_json::from_slice(&said).map_err(|error| {
+            Error::new(
+                ErrorCode::Protocol,
+                format!("The guest's answer couldn't be read: {error}."),
+            )
+        })
+    }
+}
