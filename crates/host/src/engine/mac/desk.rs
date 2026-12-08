@@ -132,9 +132,13 @@ unsafe extern "C" {
     fn IOSurfaceUnlock(surface: *const c_void, options: u32, seed: *mut u32) -> i32;
 }
 
-/// Whether the view was made, which it isn't without a login session.
+/// Whether the view was made, which it isn't without a login session. Kept apart from what is
+/// held: input takes that out for as long as it sends its events, and a picture asked for in
+/// the meantime has a view all the same.
+static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn is_open() -> bool {
-    HOLDING.lock().unwrap().is_some()
+    OPENED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Whether this process has a login session on this Mac's screen, which AppKit needs.
@@ -190,6 +194,7 @@ pub(super) fn open(machine: &VZVirtualMachine) -> Result<()> {
         });
     }
     *HOLDING.lock().unwrap() = Some(Holding::default());
+    OPENED.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
