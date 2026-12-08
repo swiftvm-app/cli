@@ -44,6 +44,13 @@ fn is_field(entry: &Entry) -> bool {
     entry.role == "textfield" && !entry.states.iter().any(|state| state == "disabled")
 }
 
+/// The part that `focus` gave the keyboard to, if that was not long ago.
+fn fresh(focused: Option<(String, u64)>, now: u64) -> Option<String> {
+    focused
+        .filter(|(_, at)| now.saturating_sub(*at) < FOCUS_KEPT.as_millis() as u64)
+        .map(|(key, _)| key)
+}
+
 /// What to say where a field that was typed into holds something else than the text, which is
 /// compared as the look shows both: on one line, as a look is long enough to hold it.
 fn unkept(held: &str, text: &str) -> Option<Error> {
@@ -61,7 +68,7 @@ fn unkept(held: &str, text: &str) -> Option<Error> {
 }
 
 /// How long a part that was given the keyboard is still the one a Return is meant for.
-const FOCUS_KEPT: Duration = Duration::from_secs(60);
+const FOCUS_KEPT: Duration = Duration::from_secs(20);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -86,6 +93,8 @@ pub struct Acted {
     pub entry: Option<Entry>,
     /// Where it happened, in points: where it was clicked, or what was moved to.
     pub place: Option<(f64, f64)>,
+    /// Something to say of what was done, as that it couldn't be confirmed.
+    pub note: Option<String>,
 }
 
 impl Acted {
@@ -94,6 +103,7 @@ impl Acted {
             number: located.number,
             entry: located.entry.clone(),
             place: located.place,
+            note: None,
         }
     }
 }
@@ -354,6 +364,7 @@ impl Session<'_> {
                 number: None,
                 entry: None,
                 place: None,
+                note: None,
             },
             Acted::of,
         ))
@@ -413,6 +424,7 @@ impl Session<'_> {
         // and then written over what is selected.
         let field = is_field(entry);
         let secret = entry.states.iter().any(|state| state == "secure");
+        let had_value = entry.value.is_some();
         match self.link.job(Job::Act(Act {
             user: self.link.user.clone(),
             key,
@@ -443,6 +455,7 @@ impl Session<'_> {
         self.acted();
         // Confirmed by reading it again, where it says what it holds: not a password's, which
         // says dots, and not where it can't be found again, which doesn't undo what was typed.
+        let mut acted = Acted::of(&located);
         if let Some(number) = located.number
             && !secret
             && text.chars().count() < 150
@@ -452,32 +465,41 @@ impl Session<'_> {
                 && let Some(entry) = again.entry.as_ref()
                 && entry.role == "textfield"
                 && !entry.states.iter().any(|state| state == "secure")
-                && let Some(error) = unkept(entry.value.as_deref().unwrap_or_default(), text)
             {
-                return Err(error);
+                if entry.value.is_none() && !had_value && !text.is_empty() {
+                    // A field that has never said what it holds doesn't say now either.
+                    acted.note = Some("It was typed into, but the field doesn't say what it holds, so that couldn't be read back.".into());
+                } else if let Some(error) = unkept(entry.value.as_deref().unwrap_or_default(), text) {
+                    return Err(error);
+                }
+            } else {
+                acted.note = Some(
+                    "It was typed into, but the field couldn't be found again to read back what it holds."
+                        .into(),
+                );
             }
         }
-        Ok(Acted::of(&located))
+        Ok(acted)
     }
 
-    /// What a Return does on a Mac where the keyboard is on a pop-up button, a menu button or a
-    /// menu bar item that `focus` chose: it opens the menu, which the guest's agent does, as
-    /// macOS opens none for a Return. `true` if it did, and then no key is to be pressed; `false`
-    /// where the guest isn't a Mac or what has the keyboard has no menu, and the key is.
+    /// What a Return does on a Mac for the part that `focus` has just given the keyboard to, when
+    /// that is a pop-up button, a menu button or a menu bar item: it opens the menu, which the
+    /// guest's agent does, as macOS opens none for a Return. It is only for the first Return
+    /// after `focus`, and nothing else done since: the hint that `focus` left is gone with
+    /// the next thing done, and with this. `true` if the menu was opened, and then no key is to be
+    /// pressed; `false` where the guest isn't a Mac, there is no such hint, or the agent says
+    /// that the part has no menu to open or one is open already, and the key is.
     pub fn show_menu(&mut self) -> Result<bool> {
         if self.link.host.machine(&self.link.name)?.os != GuestOs::Macos {
             return Ok(false);
         }
-        let hint = self
-            .link
-            .focused
-            .clone()
-            .filter(|(_, at)| now_ms().saturating_sub(*at) < FOCUS_KEPT.as_millis() as u64)
-            .map(|(key, _)| key)
-            .unwrap_or_default();
+        let Some(key) = fresh(self.link.focused.take(), now_ms()) else {
+            return Ok(false);
+        };
+        self.save();
         match self.link.job(Job::Act(Act {
             user: self.link.user.clone(),
-            key: hint,
+            key,
             action: Do::ShowMenu,
             text: None,
         })) {
@@ -529,6 +551,13 @@ mod tests {
             depth: 0,
             holder: None,
         }
+    }
+
+    #[test]
+    fn a_focus_is_the_hint_for_a_return_only_while_it_is_fresh() {
+        assert_eq!(fresh(Some(("k".into(), 1_000)), 2_000).as_deref(), Some("k"));
+        assert_eq!(fresh(Some(("k".into(), 1_000)), 1_000 + 21_000), None);
+        assert_eq!(fresh(None, 5), None);
     }
 
     #[test]

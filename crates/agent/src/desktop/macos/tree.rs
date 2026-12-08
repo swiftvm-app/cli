@@ -560,39 +560,59 @@ impl Found {
 /// items.
 const MENU_HOLDERS: [&str; 3] = ["AXPopUpButton", "AXMenuButton", "AXMenuBarItem"];
 
-/// Opens the menu of the menu bar item that `key` names, which `focus` chose: the keyboard is
-/// never on it, so what the system says has it is not asked first. Without one, of what has the
-/// keyboard, as the system says now and not as it was said before.
+/// Opens the menu of the part that `key` names, which `focus` has just given the keyboard to, and
+/// only if it still has it and none is open: a pop-up button, a menu button, or a menu bar item
+/// (which the keyboard is never on, and `focus` takes in name only). What is asked of is what the
+/// host says was focused, and the system is asked whether that still holds, not trusted: where it
+/// doesn't, or a menu is open already (a Return then chooses what is chosen in it), the answer is
+/// `unsupported`, and the host presses the real key.
 fn show_menu(key: &str) -> Result<(), Error> {
-    let chosen =
-        if key.is_empty() { None } else { find(key).ok() }.filter(|chosen| chosen.role == "AXMenuBarItem");
-    let element = match chosen {
-        Some(chosen) => chosen.element,
-        None => {
-            let system = Element::system_wide();
-            system.patience(PATIENCE);
-            system
-                .attribute("AXFocusedUIElement")
-                .ok()
-                .map(Element::from)
-                .filter(|element| {
-                    element
-                        .attribute("AXRole")
-                        .ok()
-                        .and_then(|role| role.text())
-                        .is_some_and(|role| MENU_HOLDERS.contains(&role.as_str()))
-                })
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unsupported,
-                        "What has the keyboard has no menu to open.",
-                    )
-                })?
-        }
+    let none = || {
+        Error::new(
+            ErrorCode::Unsupported,
+            "What has the keyboard has no menu to open.",
+        )
     };
+    if key.is_empty() {
+        return Err(none());
+    }
+    let found = find(key).map_err(|_| none())?;
+    if !MENU_HOLDERS.contains(&found.role.as_str()) {
+        return Err(none());
+    }
+    let open = if found.role == "AXMenuBarItem" {
+        found
+            .element
+            .attribute("AXSelected")
+            .ok()
+            .and_then(|selected| selected.truthy())
+            == Some(true)
+    } else {
+        // It has the keyboard, which a menu bar item can't, and a menu under it is open.
+        let focused = found
+            .element
+            .attribute("AXFocused")
+            .ok()
+            .and_then(|focused| focused.truthy());
+        if focused != Some(true) {
+            return Err(none());
+        }
+        found.element.children().is_ok_and(|children| {
+            children.iter().any(|child| {
+                child
+                    .attribute("AXRole")
+                    .ok()
+                    .and_then(|role| role.text())
+                    .is_some_and(|role| role == "AXMenu")
+            })
+        })
+    };
+    if open {
+        return Err(none());
+    }
     ["AXShowMenu", "AXPress"]
         .iter()
-        .find_map(|action| element.perform(action).ok())
+        .find_map(|action| found.element.perform(action).ok())
         .ok_or_else(|| Error::new(ErrorCode::Guest, "The menu didn't open."))
 }
 

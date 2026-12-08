@@ -780,7 +780,12 @@ impl<'a> Run<'a> {
             Step::Set { target, text } => {
                 let acted = self.session()?.set(target, text)?;
                 self.said("Set", &acted);
-                Ok(with_element(json!({ "set": text.chars().count() }), &acted))
+                let mut result = with_element(json!({ "set": text.chars().count() }), &acted);
+                if let Some(note) = &acted.note {
+                    self.say(note);
+                    result["note"] = json!(note);
+                }
+                Ok(result)
             }
             Step::Until { wait, timeout } => {
                 let timeout = timeout.unwrap_or_else(|| wait.default_timeout());

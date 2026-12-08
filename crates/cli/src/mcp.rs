@@ -520,6 +520,16 @@ fn button(fields: &Map<String, Value>) -> Result<Button, Problem> {
 }
 
 fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value>) -> Result<Done, Problem> {
+    let done = step_of(host, machine, action, fields)?;
+    // Whatever was done to the screen moves the keyboard on from what the command line's `focus`
+    // gave it, which a Return that follows would otherwise still be taken for.
+    if !matches!(action, "look" | "wait") {
+        _ = host.session(machine).map(|mut session| session.acted());
+    }
+    Ok(done)
+}
+
+fn step_of(host: &Host, machine: &str, action: &str, fields: &Map<String, Value>) -> Result<Done, Problem> {
     let failed = |error: host::Error| error.message;
     match action {
         "look" => {
@@ -591,6 +601,16 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             let keys = keys
                 .filter(|keys| !keys.is_empty())
                 .ok_or_else(|| "Say which keys.".to_string())?;
+            // A Mac's Return that follows a `focus` of the command line opens the menu of a pop-up
+            // button, as it does there: this tool has no focus of its own to leave one.
+            if crate::screen::is_return(&keys)
+                && host
+                    .session(machine)
+                    .and_then(|mut session| session.show_menu())
+                    .unwrap_or(false)
+            {
+                return Ok(said("Opened the menu of what has the keyboard."));
+            }
             host.press_keys(machine, &keys).map_err(failed)?;
             Ok(said(format!("Pressed {}.", keys.join(", "))))
         }
