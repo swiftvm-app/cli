@@ -73,6 +73,32 @@ struct Phase {
     failure: Option<String>,
 }
 
+/// How a Mac's display was measured in points, which its agent says.
+#[derive(Default)]
+struct Points {
+    /// The width of the display in pixels and the scale that the guest's size in points gave it.
+    measured: Option<(u32, f64)>,
+    /// The agent is being asked.
+    asking: bool,
+    /// When it was last asked, which is not asked again before [`POINTS_RETRY`].
+    asked: Option<Instant>,
+}
+
+/// How long after an agent that didn't say how large the display is it is not asked again.
+const POINTS_RETRY: Duration = Duration::from_secs(30);
+
+/// The scale of a display `width` pixels wide, from the points that the guest says it has.
+fn measure_scale(directory: &std::path::Path, width: u32) -> Option<f64> {
+    let config = crate::Config::load(directory).ok()?;
+    let job = proto::agent::Job::Trust(proto::agent::Trust {
+        user: config.user,
+        prompt: false,
+    });
+    let said = crate::desktop::run_desktop_job(directory, &job).ok()?;
+    let trusted = serde_json::from_slice::<proto::desktop::Trusted>(&said).ok()?;
+    crate::desktop::scale_of(width, trusted.display?[0])
+}
+
 struct Service {
     os: GuestOs,
     engine: Box<dyn Engine>,
@@ -90,9 +116,7 @@ struct Service {
     /// Requests that haven't been answered yet.
     answering: AtomicUsize,
     /// The width of the display in pixels and the scale that the guest's size in points gave it.
-    points: Mutex<Option<(u32, f64)>>,
-    /// When the guest was last asked how large its display is in points.
-    points_asked: Mutex<Option<Instant>>,
+    points: Arc<Mutex<Points>>,
 }
 
 struct Shared {
@@ -250,45 +274,36 @@ impl Service {
 
     /// `size` with its pixels counted in points as the guest counts them, which a Mac says: its
     /// agent tells how large the main display is in points, and the picture's width over that
-    /// is the scale. What the engine said stands where the guest says nothing yet, and is asked
-    /// again a little later.
+    /// is the scale. The agent is asked in the background, never while a request waits for it,
+    /// which an agent that doesn't answer takes half a minute over: what the engine said stands
+    /// until it has, and where it didn't, for a while before it is asked again.
     fn counted(&self, size: ScreenSize) -> ScreenSize {
         if self.os != GuestOs::Macos {
             return size;
         }
-        if let Some((pixels, scale)) = *self.points.lock().unwrap()
+        let mut points = self.points.lock().unwrap();
+        if let Some((pixels, scale)) = points.measured
             && pixels == size.width
         {
             return ScreenSize { scale, ..size };
         }
-        if self
-            .points_asked
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
-        {
+        let waiting = points.asked.is_some_and(|at| at.elapsed() < POINTS_RETRY);
+        if points.asking || waiting {
             return size;
         }
-        *self.points_asked.lock().unwrap() = Some(Instant::now());
-        let measured = crate::Config::load(&self.directory)
-            .ok()
-            .and_then(|config| {
-                let job = proto::agent::Job::Trust(proto::agent::Trust {
-                    user: config.user,
-                    prompt: false,
-                });
-                crate::desktop::run_desktop_job(&self.directory, &job).ok()
-            })
-            .and_then(|said| serde_json::from_slice::<proto::desktop::Trusted>(&said).ok())
-            .and_then(|trusted| trusted.display)
-            .and_then(|display| crate::desktop::scale_of(size.width, display[0]));
-        match measured {
-            Some(scale) => {
-                *self.points.lock().unwrap() = Some((size.width, scale));
-                ScreenSize { scale, ..size }
+        points.asking = true;
+        points.asked = Some(Instant::now());
+        drop(points);
+        let (directory, width, shared) = (self.directory.clone(), size.width, self.points.clone());
+        std::thread::spawn(move || {
+            let scale = measure_scale(&directory, width);
+            let mut points = shared.lock().unwrap();
+            points.asking = false;
+            if let Some(scale) = scale {
+                points.measured = Some((width, scale));
             }
-            None => size,
-        }
+        });
+        size
     }
 
     /// Answers the requests of one connection.
@@ -808,8 +823,7 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         screen: Screen::new(directory),
         shared,
         answering: AtomicUsize::new(0),
-        points: Mutex::new(None),
-        points_asked: Mutex::new(None),
+        points: Arc::default(),
         unmounted: AtomicBool::new(true),
         stale: AtomicBool::new(false),
     });
