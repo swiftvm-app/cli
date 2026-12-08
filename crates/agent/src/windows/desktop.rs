@@ -194,6 +194,13 @@ pub fn act(request: &Act) -> Result<(), Error> {
     let action = match request.action {
         Do::Focus => "focus",
         Do::Set => "set",
+        // A key that opens a menu is a key press everywhere but on a Mac.
+        Do::ShowMenu => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Only a Mac opens a menu for a Return.",
+            ));
+        }
     };
     environment.insert("SVM_ACTION".to_string(), action.to_string());
     if let Some(text) = &request.text {

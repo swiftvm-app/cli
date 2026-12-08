@@ -261,12 +261,14 @@ An `Element`: `{"number": 12, "role": "button", "label": "Save", "id": "settings
 | `click`, `move` | `{"clicked": [x, y], "element": Element}` or `{"moved": [x, y], "element": Element}`: the place in points, and the element that was chosen, if the target was one |
 | `drag` | `{"dragged": {"from": [x, y], "to": [x, y]}, "from": Element, "to": Element}` |
 | `scroll` | `{"scrolled": "down", "notches": 3, "element": Element}` |
-| `focus` | `{"focused": [x, y], "element": Element}` |
+| `focus` | `{"focused": [x, y], "element": Element}`. On a Mac a menu bar item takes the keyboard in name only: it is remembered for a Return that follows |
 | `set` | `{"set": <characters>, "element": Element}`. Where the guest's accessibility won't take the value, the field is given the keyboard, selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and typed into, or cleared with Delete for `''`, and read again: `guest` if it holds something else. An element read off the pixels has no field to set: `not-found` |
 | `until` | `{"until": "“Saved” is on the screen after 1.2 s", "seconds": 1.2}`. Exit status 124 and `{"error": {"code": "timed-out", ...}}` when it ran out of time |
 | `allow <machine> --password <password>` | `{"allowed": "<machine>"}`. Reports progress on standard error: `{"progress": "allowing", "step": "..."}`. A guest that isn't a Mac is `unsupported` |
 
 **Progress.** Without `--json`, a step that takes long says so on standard error: `until` at once ("Waiting up to 30 s for “Saved” to show..."), the others after two seconds (the first read of a desktop after the guest's agent was updated, or after the reader on Windows was made, takes several). With `--json` nothing is written there, except `allow`'s progress lines.
+
+**Return on a Mac.** A `key` step that is a Return or an Enter on its own, on a Mac guest where the agent finds a pop-up button, a menu button or the menu bar item that `focus` chose holding the keyboard, opens that menu through the agent and answers `{"pressed": ["Return"], "opened": "menu"}`; any other key is a key press as ever.
 
 **Chaining.** `--then <command> [arguments]` follows a step with another, for the same machine, in one process. The result is one document, `{"steps": [Result, ...]}`, each with `"command"` added. A step that fails ends the chain: `{"steps": [...done], "failed": <index>, "error": Error}`.
 

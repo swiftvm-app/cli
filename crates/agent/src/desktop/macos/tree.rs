@@ -550,10 +550,56 @@ impl Found {
     }
 }
 
+/// What opens a menu when it is given a Return: the buttons that hold one, and the menu bar's
+/// items.
+const MENU_HOLDERS: [&str; 3] = ["AXPopUpButton", "AXMenuButton", "AXMenuBarItem"];
+
+/// Opens the menu of what has the keyboard, or of the menu bar item that `key` names when the
+/// keyboard is on something that has none: asked of the system, not of what was done before.
+fn show_menu(key: &str) -> Result<(), Error> {
+    let system = Element::system_wide();
+    system.patience(PATIENCE);
+    let focused = system
+        .attribute("AXFocusedUIElement")
+        .ok()
+        .map(Element::from)
+        .and_then(|element| {
+            let role = element.attribute("AXRole").ok().and_then(|role| role.text())?;
+            MENU_HOLDERS.contains(&role.as_str()).then_some(element)
+        });
+    let element = match focused {
+        Some(element) => element,
+        None if !key.is_empty() => {
+            let chosen = find(key)?;
+            if chosen.role != "AXMenuBarItem" {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "What has the keyboard has no menu to open.",
+                ));
+            }
+            chosen.element
+        }
+        None => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "What has the keyboard has no menu to open.",
+            ));
+        }
+    };
+    ["AXShowMenu", "AXPress"]
+        .iter()
+        .find_map(|action| element.perform(action).ok())
+        .ok_or_else(|| Error::new(ErrorCode::Guest, "The menu didn't open."))
+}
+
 pub fn act(request: &Act) -> Result<(), Error> {
     require_access()?;
+    if request.action == Do::ShowMenu {
+        return show_menu(&request.key);
+    }
     let found = find(&request.key)?;
     match request.action {
+        Do::ShowMenu => unreachable!("done above"),
         Do::Focus => focus(&found),
         Do::Set => {
             let text = request
@@ -588,6 +634,9 @@ fn focus(found: &Found) -> Result<(), Error> {
                 Err(found.failed("can't be raised this way. Click on it instead."))
             }
         }
+        // The menu bar isn't in the keyboard's reach: it takes it in name, and a Return after
+        // opens its menu ([`Do::ShowMenu`]), which is all a person would do with it.
+        "AXMenuBarItem" => Ok(()),
         _ => {
             let refused = || found.failed("can't be given the keyboard this way. Click on it instead.");
             found

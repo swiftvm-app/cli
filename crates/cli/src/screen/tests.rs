@@ -429,3 +429,19 @@ fn the_words_of_a_plain_step_are_checked_before_anything_is_done() {
     // A key that no keyboard has is found out when it is pressed, which is a step that failed.
     assert!(parse("key", &words("NoSuchKey")).is_ok());
 }
+
+#[test]
+fn only_a_bare_return_may_open_a_menu() {
+    assert!(is_return(&words("Return")));
+    assert!(is_return(&words("enter")));
+    for other in [
+        "",
+        "Return Return",
+        "shift+Return",
+        "ctrl+Return",
+        "space",
+        "Escape",
+    ] {
+        assert!(!is_return(&words(other)), "{other:?}");
+    }
+}

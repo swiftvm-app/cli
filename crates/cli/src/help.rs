@@ -186,7 +186,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "focus",
                 "<machine> <target>",
-                "Give an element the keyboard, so that the key that follows goes to it: Return presses a button, space opens a Mac's pop-up button or a Linux or Windows menu button, as it does for a person. A part that can't be given the keyboard that way is clicked instead, as a Mac's menu bar items are, which opens their menu.",
+                "Give an element the keyboard, so that the key that follows goes to it: Return presses a button. A part that can't be given the keyboard that way is clicked instead. On a Mac, a menu bar item takes the keyboard in name only, and key Return then opens its menu, as it does for a pop-up button that has it.",
             ),
             (
                 "set",
@@ -211,7 +211,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "key",
                 "<machine> <key>...",
-                "Press keys in order. Examples include Return, Escape, Tab, F5, ctrl+s and ctrl+shift+t.",
+                "Press keys in order. Examples include Return, Escape, Tab, F5, ctrl+s and ctrl+shift+t. On a Mac, a Return on its own, with a pop-up button, a menu button or a menu bar item that focus chose holding the keyboard, opens that menu instead, as macOS opens none for a Return; every other key is pressed as it is.",
             ),
             (
                 "open",

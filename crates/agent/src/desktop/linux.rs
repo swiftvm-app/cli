@@ -132,6 +132,13 @@ pub fn act(request: &Act) -> Result<(), Error> {
     let kind = match request.action {
         Do::Focus => "focus",
         Do::Set => "set",
+        // A key that opens a menu is a key press everywhere but on a Mac.
+        Do::ShowMenu => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Only a Mac opens a menu for a Return.",
+            ));
+        }
     };
     let body = serde_json::json!({"do": kind, "key": request.key, "text": request.text});
     ask(&request.user, &body).map(drop)

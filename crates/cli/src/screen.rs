@@ -783,6 +783,12 @@ impl<'a> Run<'a> {
                 )
             }
             Step::Plain { command, words } => {
+                // A Mac opens no menu for a Return, which a person means by it where a pop-up
+                // button or a menu bar item has the keyboard: its agent opens it.
+                if command == "key" && is_return(words) && self.session()?.show_menu()? {
+                    self.say("Opened the menu of what has the keyboard.");
+                    return Ok(json!({ "pressed": words, "opened": "menu" }));
+                }
                 let mut all = vec![self.machine.clone()];
                 all.extend(words.iter().cloned());
                 let done = desktop::run(command, &all, self.json)?;
@@ -801,6 +807,11 @@ impl<'a> Run<'a> {
             self.say(format!("{what} {named}."));
         }
     }
+}
+
+/// Whether the words of a `key` step are a Return on its own, with no modifier.
+pub fn is_return(words: &[String]) -> bool {
+    matches!(words, [key] if ["return", "enter"].contains(&key.to_lowercase().as_str()))
 }
 
 fn with_element(mut result: Value, acted: &Acted) -> Value {

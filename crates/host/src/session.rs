@@ -32,7 +32,14 @@ struct Kept {
     look: Look,
     /// When the screen was last worked, in milliseconds since 1970.
     acted: Option<u64>,
+    /// The part that `focus` last gave the keyboard to, as the guest names it, and when. Only a
+    /// hint to the guest, which is asked what has the keyboard: a menu bar item can't have it.
+    #[serde(default)]
+    focused: Option<(String, u64)>,
 }
+
+/// How long a part that was given the keyboard is still the one a Return is meant for.
+const FOCUS_KEPT: Duration = Duration::from_secs(60);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -75,6 +82,7 @@ struct Link<'a> {
     name: String,
     user: String,
     acted: Option<u64>,
+    focused: Option<(String, u64)>,
 }
 
 impl Link<'_> {
@@ -203,6 +211,7 @@ impl Host {
                 name: name.to_string(),
                 user: config.user,
                 acted: kept.acted,
+                focused: kept.focused,
             },
             look: kept.look,
             file,
@@ -216,6 +225,7 @@ impl Session<'_> {
         let kept = Kept {
             look: self.look.clone(),
             acted: self.link.acted,
+            focused: self.link.focused.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec(&kept) {
             // Kept for the commands that follow: not being able to is no failure of this one. It
@@ -231,6 +241,8 @@ impl Session<'_> {
     /// Notes that something was done to the screen, which a look that follows waits out.
     pub fn acted(&mut self) {
         self.link.acted = Some(now_ms());
+        // Whatever is done moves the keyboard on from what had been given it.
+        self.link.focused = None;
         self.save();
     }
 
@@ -338,6 +350,12 @@ impl Session<'_> {
             })) {
                 Ok(_) => {
                     self.acted();
+                    self.link.focused = located
+                        .entry
+                        .as_ref()
+                        .and_then(|entry| entry.key.clone())
+                        .map(|key| (key, now_ms()));
+                    self.save();
                     return Ok(Acted::of(&located));
                 }
                 // Not every part can be given the keyboard that way: a click on it does.
@@ -421,6 +439,36 @@ impl Session<'_> {
             }
         }
         Ok(Acted::of(&located))
+    }
+
+    /// What a Return does on a Mac where the keyboard is on a pop-up button, a menu button or a
+    /// menu bar item that `focus` chose: it opens the menu, which the guest's agent does, as
+    /// macOS opens none for a Return. `true` if it did, and then no key is to be pressed; `false`
+    /// where the guest isn't a Mac or what has the keyboard has no menu, and the key is.
+    pub fn show_menu(&mut self) -> Result<bool> {
+        if self.link.host.machine(&self.link.name)?.os != GuestOs::Macos {
+            return Ok(false);
+        }
+        let hint = self
+            .link
+            .focused
+            .clone()
+            .filter(|(_, at)| now_ms().saturating_sub(*at) < FOCUS_KEPT.as_millis() as u64)
+            .map(|(key, _)| key)
+            .unwrap_or_default();
+        match self.link.job(Job::Act(Act {
+            user: self.link.user.clone(),
+            key: hint,
+            action: Do::ShowMenu,
+            text: None,
+        })) {
+            Ok(_) => {
+                self.acted();
+                Ok(true)
+            }
+            // Not one that has a menu, or an agent that doesn't know to ask: a person's key.
+            Err(_) => Ok(false),
+        }
     }
 
     /// Waits for `wait`, `timeout` at most.

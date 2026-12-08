@@ -122,6 +122,10 @@ pub enum Do {
     Focus,
     /// Replaces what a text field holds.
     Set,
+    /// Opens the menu of what has the keyboard: a pop-up button, a menu button, or the menu bar
+    /// item that [`Do::Focus`] chose, named by the request's key if it has one. A Mac's answer
+    /// to a Return that a person would press there; `unsupported` for anything else.
+    ShowMenu,
 }
 
 /// A request for [`Job::Act`].
