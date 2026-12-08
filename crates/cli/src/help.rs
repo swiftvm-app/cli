@@ -773,6 +773,37 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 invocation(ui, "allow", "dev --password secret"),
             ));
         }
+        "skill" | "skill install" => {
+            sections.push(section(
+                ui,
+                "What the skill does",
+                [
+                    "Agents that follow it make machines only through its helper, scripts/svm-vms, and keep to these rules:",
+                    "- One base image per system for the whole account: base-linux (Ubuntu with an Xfce desktop, Docker and build tools), base-macos (Command Line Tools and Homebrew, signed in by itself, its screen open to the desktop commands) and base-windows (Git, signed in by itself). Each is built the first time a project needs it, after the agent asks: macOS and Windows take up to an hour and download their installers.",
+                    "- A project may save one image per system on top of a base, which holds only what the project added, and keep one machine per system for its build caches, stopped when idle.",
+                    "- Other machines are made for a task and deleted when it is done. A Mac waits for one of the two slots that macOS allows, and an agent never stops or deletes another project's machine.",
+                    "- No other installation of a system: no create from the catalog, no --script, --ipsw or --iso, and no image saved whole.",
+                    "- Asked to set a project up, the agent writes a VM script (scripts/vm, or another path), .svm/config and .svm/provision into it, to commit.",
+                    "Read SKILL.md in the installed folder for the whole of it.",
+                ]
+                .iter()
+                .map(|line| {
+                    let after = if line.starts_with("- ") { "    " } else { "  " };
+                    ui.wrap(line, "  ", after)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ));
+            sections.push(section(
+                ui,
+                "Example",
+                [
+                    invocation(ui, "skill install", ""),
+                    invocation(ui, "skill install", "--project"),
+                ]
+                .join("\n"),
+            ));
+        }
         "exec" => sections.push(section(ui, "Example", invocation(ui, "exec", "dev -- uname -a"))),
         "mcp" => {
             sections.push(section(
