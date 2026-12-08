@@ -747,7 +747,17 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         Box::new(move |failure| shared.stopped(failure))
     })?;
 
-    let window = engine.open_window(&config.name)?;
+    // A window that was asked for (--gui) is one to fail the start for. The view that the screen
+    // commands read a Mac's display through is no such thing: without it the machine runs
+    // headless, as it did before there was one.
+    let window = match engine.open_window(&config.name) {
+        Ok(window) => window,
+        Err(error) if !gui => {
+            log(&format!("Couldn't set up the view of the display: {error}"));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let forget = || {
         _ = std::fs::remove_file(&socket);
         _ = std::fs::remove_file(&vnc);
