@@ -106,7 +106,11 @@ svm ssh win
 svm stop win
 ```
 
-Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts, nested virtualization and `image save` don't, yet.
+Commands run as the machine's account, which is an administrator, signed in without its password: they have its profile, but no network credentials. Windows machines run headless: there is no `--gui`, desktop or VNC yet. `snapshot`, `revert` and shared folders work: `svm share win ~/Projects` puts the folder at `Z:\Projects`, for every account. Setup scripts and nested virtualization don't, yet. `exec` and `cp` run as the machine's account: `--user` takes another real account of the guest, not `root` or `SYSTEM`. Programs on a shared folder run, also from a read-only one, which refuses every change.
+
+`image save` works for Windows too, and `create <image>` makes a machine of it. A new machine starts with its own name and machine GUID, and restarts once to take the name: `wait` returns after that. It keeps the security identifier (SID) of the machine that was saved, so don't join such machines to a domain.
+
+`image save --on-top` saves only what the machine wrote since it was made, on top of the image it was made from, for Linux, Windows and Mac machines alike. That takes the time and room of what was written, not of the whole disk. An image that others are built on can't be deleted. Up to 16 images can be saved on top of each other: [the API document](docs/api.md#images-on-top-of-others) has the limits and what reading through them costs.
 
 ## Release
 

@@ -125,6 +125,14 @@ Files the guest writes there belong to this computer's user, whichever account i
 
 Windows sees changes made on this computer when it next looks, which may take a few seconds, and doesn't follow links that point out of the folder. Files over 4 GB can't be copied through the drive.
 
+#### Programs in a read-only share
+
+A program runs from a read-only share on all three systems, and a write to it fails, whichever account tries it: `Operation not permitted`, or `Permission denied` for opening a file to write. That holds for creating, appending, deleting, renaming, `chmod`, `touch`, setting attributes and links. Checked on each system with a real guest.
+
+- Linux: nothing is `noexec`. A script or a static binary starts at `/mnt/shared/<name>/<file>`.
+- Windows: a program starts from `Z:\<name>`, also with ShellExecute (`Start-Process`, `start`), which asks a question for a program from the Internet zone that no one can answer. The agent maps the drive by a host name, `svm-host`, which it writes in the guest's hosts file, because Windows puts a path with an address in the Internet zone and one with a name in the Local intranet. Files in a read-only share have the read-only attribute, so that Windows' client refuses a change itself. A move out of the folder (`move`, `Move-Item` to another drive) copies the file and says that it moved, though the file stays. A file isn't marked with the Mark of the Web, so SmartScreen doesn't look at it. A 200 MB program: 9.4 s the first time (bringing it over takes about 5 s, Defender's scan the rest), 4.5 s after that, which is what a local copy of it takes too.
+- macOS: a signed program starts, as does a script. An arm64 program without a signature (not even an ad-hoc one) is killed by the system, as on any Apple silicon Mac. A file with the `com.apple.quarantine` attribute on this computer keeps it in the guest, where Gatekeeper rejects it and kills the program: the guest can't remove the attribute from a read-only folder, and no setting of the guest lets it pass. Remove it here first: `xattr -dr com.apple.quarantine <folder>`. Files that were not downloaded have none.
+
 ### Image
 
 | Field | Meaning |
@@ -149,6 +157,12 @@ An image that was saved from a machine needs a disk as large as the machine's, a
 - `image export` writes an image on top of others whole, as one layer, which takes as long as `image save` without `--on-top` and as much room as the disk holds. `image import` makes an image of its own, with no `base`.
 - On a Mac there are no layers: an image is a copy of the disk made by APFS cloning, which also shares what the machine hasn't changed and takes room for what it writes. `--on-top` records `base` and holds the image to the same rule for deleting. A store on another file system copies the whole disk.
 - Snapshots between an image and the machine that was saved on top of it are in the new image's layers.
+
+#### Windows images
+
+`image save` works for Windows machines, whole and on top, and `create <image>` makes a Windows machine of one. The image holds the disk and the firmware's variables (the boot entry), which the new machine starts with. It needs the same host as the machine had: an image of an arm64 machine on an x64 computer is `unsupported`.
+
+A machine made of an image is the same Windows, with the accounts and files of the machine that was saved. Setup doesn't run again. Its first start gives it a new machine GUID and, if the name differs, renames the computer after the machine, which restarts Windows once. `wait` returns after that. The security identifier (SID) of the computer is the one of the machine that was saved, as Windows only changes it with Sysprep, so don't join such machines to a domain. `--iso`, `--edition`, `--language`, `--ipsw`, `--password` and `--user` with another account fail with `invalid-argument`, as the image has its own.
 
 How deep: at most 16 images can be saved on top of each other, and an image stands on 62 layers at most, itself and the layers under it, whichever comes first. A machine made from it has a layer of its own, and a snapshot of its own, which is the 64 that a disk takes. `image save --on-top` beyond either fails with `invalid-argument`, saying to save without `--on-top`, which makes an image of its own. A snapshot that would pass 63 layers fails the same way.
 
@@ -185,24 +199,24 @@ What the agent in a running guest reports:
 |---|---|
 | `version` | `{"name": "svm", "version": "0.1.0", "api": 1}` |
 | `images [--all]` | `{"images": [Image]}` |
-| `create <image> ...` | `{"machine": Machine}`. Reports progress. `--share <folder>`, more than once, shares folders as `share` does |
+| `create <image> ...` | `{"machine": Machine}`. Reports progress. A machine of any image, saved ones included, needs the image's `min_cpus`, `min_memory` and `min_disk`: less is `invalid-argument`, and nothing is made. `--share <folder>`, more than once, shares folders as `share` does |
 | `list` | `{"machines": [Machine]}`, sorted by name |
 | `create macos [--ipsw <file>]` | `{"machine": Machine}`. Installs from Apple or a local restore image on Apple silicon. Add `--password` for unattended account and guest tools setup on macOS 27 or later |
 | `create windows [--iso <file> \| --language <name>] [--edition <name>]` | `{"machine": Machine}`. Without `--iso`, downloads Windows 11 from Microsoft, in `--language` (Microsoft's name for it, such as `French`, or a language tag, such as `fr`), or else in the first of the user's languages that Microsoft offers, or English. A refusal from Microsoft, a `--language` it doesn't offer that day, or a page without a checksum for the language, is `download`; the message names `--iso`. Reports progress while QEMU, the virtio-win drivers, OpenSSH and Windows download, the first time. The first `start` installs Windows unattended, and `wait` returns once it is done. Apple silicon Macs and Linux. `--share` shares folders as `share` does. `--script` and `--nested` fail with `invalid-argument` |
-| `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins |
+| `start <machine> [--gui]` | `{"machine": Machine}`. Returns once boot begins. A Mac fails with `limit` when two others are running, which is all that macOS allows: stop one, then start it again |
 | `stop <machine> [--timeout <seconds>] [--force]` | `{"machine": Machine}`. Requests guest shutdown and cuts power if the timeout expires (30 seconds by default). `--force` cuts power immediately |
 | `delete <machine>` | `{"deleted": "<machine>"}` |
 | `share <machine> <folder> [--name <name>] [--read-only]` | `{"share": Share}`. Without a name, the share is named after the folder's last part. A running machine gets it at once: the answer comes once the guest has mounted it, or once that has been asked of a guest that is still starting. A machine started by an older build gets it at its next start, and the command fails with `protocol` |
 | `unshare <machine> <name>` | `{"unshared": "<name>"}`. A running machine lets go of it at once, or, if an older build started it, at its next start, and the command fails with `protocol` |
 | `info <machine>` | `{"machine": Machine, "guest": Guest or null, "guest_error": Error or null}`. `guest` is `null` for a machine that isn't running. `guest_error` is set when the agent didn't answer |
 | `wait <machine>` | `{"guest": Guest}`. Reports progress |
-| `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream |
+| `exec <machine> -- <command>` | `{"exit": {"status": 0}, "output": "...", "errors": "..."}`. `exit` has `status`, or `signal`, and may have `"timed_out": true` or `error`. Output is collected, then printed: use `ssh` for a stream. On Windows `exec` and `cp` run as the machine's account, an administrator with an elevated token, and `--user` takes another real account (`root` and `SYSTEM` give `io`, `Couldn't sign in`). To run as SYSTEM, have the task scheduler do it (`schtasks /create ... /ru SYSTEM`) |
 | `cp <from> <to>` | `{"copied": {"from": "...", "to": "..."}}` |
 | `snapshot <machine> <name>` | `{"snapshot": Snapshot}`. `invalid-argument` while Windows is still being installed |
 | `snapshots <machine>` | `{"snapshots": [Snapshot]}` |
 | `revert <machine> <name>` | `{"machine": Machine, "reverted": "<name>"}` |
 | `delete-snapshot <machine> <name>` | `{"machine": Machine, "deleted": "<name>"}` |
-| `image save <machine> <name>` | `{"image": Image}`. Reports progress |
+| `image save <machine> <name> [--delete] [--on-top]` | `{"image": Image}`. Reports progress. Linux, Windows and Mac machines. `--on-top` saves only what the machine wrote, on the image it was made from: see [Images on top of others](#images-on-top-of-others). `--delete` deletes the machine once it is saved. A running machine is stopped, and started again unless `--delete`. `invalid-argument` while Windows is still being installed |
 | `image rename <image> <name>` | `{"image": Image}` |
 | `image delete <image>` | `{"deleted": "<image>"}` |
 | `image export <image> <file>` | `{"exported": "<image>", "file": "<file>"}` |

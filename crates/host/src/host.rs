@@ -1614,10 +1614,16 @@ impl Host {
             if !built.is_empty() {
                 return Err(Error::new(
                     ErrorCode::InUse,
-                    format!(
-                        "The image \"{image}\" is in use by the images {}, which are built on it. Delete them first.",
-                        built.join(", ")
-                    ),
+                    if let [only] = built.as_slice() {
+                        format!(
+                            "The image \"{image}\" is in use by the image {only}, which is built on it. Delete it first."
+                        )
+                    } else {
+                        format!(
+                            "The image \"{image}\" is in use by the images {}, which are built on it. Delete them first.",
+                            built.join(", ")
+                        )
+                    },
                 ));
             }
             if found.os == GuestOs::Macos {
