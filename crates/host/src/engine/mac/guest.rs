@@ -9,6 +9,13 @@ use crate::mac_storage::MacRequirements;
 use crate::mac_storage::{AUX as AUXILIARY, DISK, MODEL as HARDWARE};
 const IDENTIFIER: &str = "machine-identifier.bin";
 
+/// The display's size in pixels and its density, as the guest is given them.
+const DISPLAY: (isize, isize, isize) = (1920, 1200, 144);
+
+/// How many pixels of the display make one of the guest's points, which is the unit that a look
+/// counts in and a click is placed in. It is what the guest does with this density.
+pub(crate) const DISPLAY_SCALE: f64 = 1.0;
+
 pub(crate) fn mac_supported() -> bool {
     // Safety: class query, available on all supported hosts.
     unsafe { VZVirtualMachine::isSupported() }
@@ -176,9 +183,9 @@ pub(super) fn configuration(
         let graphics = VZMacGraphicsDeviceConfiguration::new();
         let display = VZMacGraphicsDisplayConfiguration::initWithWidthInPixels_heightInPixels_pixelsPerInch(
             VZMacGraphicsDisplayConfiguration::alloc(),
-            1920,
-            1200,
-            144,
+            DISPLAY.0,
+            DISPLAY.1,
+            DISPLAY.2,
         );
         graphics.setDisplays(&NSArray::from_retained_slice(&[display]));
         config.setGraphicsDevices(&NSArray::from_retained_slice(&[Retained::into_super(graphics)]));

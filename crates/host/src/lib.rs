@@ -14,6 +14,7 @@ mod host;
 mod images;
 mod import;
 mod iso;
+mod keymap;
 mod keys;
 mod layers;
 mod lock;

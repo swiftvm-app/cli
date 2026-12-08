@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use proto::agent::{Job, SetupState};
-use proto::{Request, Response, State, Status};
+use proto::{Request, Response, ScreenSize, State, Status};
 use serde::{Deserialize, Serialize};
 
 use crate::console::Console;
@@ -225,6 +225,25 @@ impl Service {
         }
     }
 
+    /// The guest's screen as a PNG: a Linux guest's desktop shows it through its VNC server, and
+    /// the engine of any other shows its guest's display from outside.
+    fn picture(&self) -> Result<(ScreenSize, Vec<u8>)> {
+        if self.os == GuestOs::Linux {
+            return self.screen.screenshot();
+        }
+        let frame = self.engine.frame()?;
+        let png = crate::png::encode(frame.size.width, frame.size.height, &frame.rgb);
+        Ok((frame.size, png))
+    }
+
+    /// Sends events to the guest's keyboard and pointer.
+    fn input(&self, events: &[proto::Input]) -> Result<ScreenSize> {
+        if self.os == GuestOs::Linux {
+            return self.screen.input(events);
+        }
+        self.engine.input(events)
+    }
+
     /// Answers the requests of one connection.
     fn answer(&self, mut stream: UnixStream) {
         if proto::welcome(&mut stream, env!("CARGO_PKG_VERSION")).is_err() {
@@ -259,13 +278,8 @@ impl Service {
                         Err(error) => Response::failed(error),
                     }
                 }
-                Request::Console | Request::Screenshot | Request::Input { .. }
-                    if self.os == GuestOs::Macos =>
-                {
+                Request::Console if self.os == GuestOs::Macos => {
                     Response::failed(crate::desktop::native_display())
-                }
-                Request::Screenshot | Request::Input { .. } if self.os == GuestOs::Windows => {
-                    Response::failed(crate::desktop::no_windows_screen())
                 }
                 Request::Console if self.shared.state() == State::Stopped => stopped(),
                 Request::Connect { .. } | Request::Screenshot | Request::Input { .. } | Request::Shares
@@ -284,13 +298,14 @@ impl Service {
                     }
                     Err(error) => Response::failed(error),
                 },
-                Request::Screenshot => match self.screen.screenshot() {
+                Request::Screenshot => match self.picture() {
                     Ok((size, png)) => {
                         let response = Response {
                             screen: Some(size),
                             screenshot: Some(proto::Screenshot {
                                 width: size.width,
                                 height: size.height,
+                                scale: size.scale,
                                 size: png.len() as u64,
                             }),
                             ..Response::done(None)
@@ -304,7 +319,7 @@ impl Service {
                     Ok(()) => Response::done(None),
                     Err(error) => Response::failed(error),
                 },
-                Request::Input { events } => match self.screen.input(&events) {
+                Request::Input { events } => match self.input(&events) {
                     Ok(size) => Response {
                         screen: Some(size),
                         ..Response::done(None)

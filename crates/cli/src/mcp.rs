@@ -528,18 +528,18 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if !(1..=3).contains(&count) {
                 return Err("count is 1, 2 or 3.".into());
             }
-            host.click(machine, x, y, button(fields)?, count as u32).map_err(failed)?;
+            host.click(machine, f64::from(x), f64::from(y), button(fields)?, count as u32).map_err(failed)?;
             Ok(said(format!("Clicked at {x}, {y}.")))
         }
         "move" => {
             let (x, y) = required_place(fields, "target")?;
-            host.move_pointer(machine, x, y).map_err(failed)?;
+            host.move_pointer(machine, f64::from(x), f64::from(y)).map_err(failed)?;
             Ok(said(format!("Moved to {x}, {y}.")))
         }
         "drag" => {
             let from = required_place(fields, "target")?;
             let to = required_place(fields, "to")?;
-            host.drag(machine, from, to, button(fields)?).map_err(failed)?;
+            host.drag(machine, (f64::from(from.0), f64::from(from.1)), (f64::from(to.0), f64::from(to.1)), button(fields)?).map_err(failed)?;
             Ok(said(format!("Dragged from {}, {} to {}, {}.", from.0, from.1, to.0, to.1)))
         }
         "scroll" => {
@@ -551,7 +551,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if !(1..=100).contains(&amount) {
                 return Err("amount is from 1 to 100.".into());
             }
-            host.scroll(machine, at, direction, amount as u32).map_err(failed)?;
+            host.scroll(machine, at.map(|(x, y)| (f64::from(x), f64::from(y))), direction, amount as u32).map_err(failed)?;
             Ok(said("Scrolled."))
         }
         "type" => {
@@ -571,7 +571,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
         "set" => {
             let (x, y) = required_place(fields, "target")?;
             let text = string(fields, "text").ok_or_else(|| "Say what the field is to hold.".to_string())?;
-            host.click(machine, x, y, Button::Left, 1).map_err(failed)?;
+            host.click(machine, f64::from(x), f64::from(y), Button::Left, 1).map_err(failed)?;
             let mut keys = vec!["ctrl+a".to_string()];
             if text.is_empty() {
                 keys.push("Delete".into());

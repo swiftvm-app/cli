@@ -82,6 +82,10 @@ impl Direction {
 pub struct Picture {
     pub width: u32,
     pub height: u32,
+    /// How many pixels of the picture make one point, the unit that `click` and the others
+    /// place things in: a place in the picture, divided by this, is a place for them. 1 except
+    /// for a guest that draws its screen sharper than it counts it, as a Retina Mac does.
+    pub scale: f64,
     /// The picture as a PNG file.
     pub png: Vec<u8>,
 }
@@ -164,17 +168,44 @@ until [ "$(xclip -selection clipboard -o 2> /dev/null)" = "$(cat "$text")" ]; do
 done
 "#;
 
+/// The pixel of a screen of `size` that the point `(x, y)` is, or an error that names the points
+/// that the screen has.
+pub(crate) fn pixel_of(size: ScreenSize, x: f64, y: f64) -> Result<(u32, u32)> {
+    let scale = if size.scale >= 1.0 { size.scale } else { 1.0 };
+    let (px, py) = ((x * scale).floor(), (y * scale).floor());
+    if x.is_nan()
+        || y.is_nan()
+        || px < 0.0
+        || py < 0.0
+        || px >= f64::from(size.width)
+        || py >= f64::from(size.height)
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{}, {} isn't on the screen, which is {} by {}: places go from 0, 0 at its top left.",
+                shown(x),
+                shown(y),
+                (f64::from(size.width) / scale).round(),
+                (f64::from(size.height) / scale).round()
+            ),
+        ));
+    }
+    Ok((px as u32, py as u32))
+}
+
+fn shown(number: f64) -> String {
+    if number.fract() == 0.0 {
+        format!("{number:.0}")
+    } else {
+        format!("{number:.1}")
+    }
+}
+
 pub(crate) fn native_display() -> Error {
     Error::new(
         ErrorCode::Unsupported,
-        "Use start --gui to interact with the macOS desktop.",
-    )
-}
-
-pub(crate) fn no_windows_screen() -> Error {
-    Error::new(
-        ErrorCode::Unsupported,
-        "Windows machines have no screen to show yet. Use exec or ssh.",
+        "A Mac guest has no console. Use ssh or exec, or start --gui to see its desktop.",
     )
 }
 
@@ -182,9 +213,11 @@ impl Host {
     fn linux_desktop(&self, name: &str) -> Result<PathBuf> {
         let directory = self.store().find(name)?;
         match crate::Config::load(&directory)?.os {
-            crate::GuestOs::Macos => Err(native_display()),
-            crate::GuestOs::Windows => Err(no_windows_screen()),
             crate::GuestOs::Linux => Ok(directory),
+            _ => Err(Error::new(
+                ErrorCode::Unsupported,
+                "Only a Linux desktop runs a VNC server, and open and clipboard work through the programs of its desktop. screenshot, click, key and type work for every system.",
+            )),
         }
     }
 
@@ -194,6 +227,7 @@ impl Host {
         Ok(Picture {
             width: shot.width,
             height: shot.height,
+            scale: shot.scale,
             png,
         })
     }
@@ -216,8 +250,17 @@ impl Host {
         self.input(name, &[])
     }
 
-    /// Clicks `count` times with `button` at a pixel of the screen.
-    pub fn click(&self, name: &str, x: u32, y: u32, button: Button, count: u32) -> Result<()> {
+    /// The pixel of the screen that the point `(x, y)` is, from its top left corner. Points are
+    /// the unit of `look` and of every place that a command takes: a pixel where the guest draws
+    /// one for each, and the several of a point where it draws sharper than it counts.
+    fn pixel_of(&self, name: &str, x: f64, y: f64) -> Result<(u32, u32)> {
+        let size = self.screen_size(name)?;
+        pixel_of(size, x, y)
+    }
+
+    /// Clicks `count` times with `button` at a point of the screen.
+    pub fn click(&self, name: &str, x: f64, y: f64, button: Button, count: u32) -> Result<()> {
+        let (x, y) = self.pixel_of(name, x, y)?;
         let mut events = vec![pointer(x, y, 0), pause(30)];
         for click in 0..count.clamp(1, 3) {
             if click > 0 {
@@ -228,13 +271,16 @@ impl Host {
         self.input(name, &events).map(drop)
     }
 
-    /// Puts the pointer at a pixel of the screen.
-    pub fn move_pointer(&self, name: &str, x: u32, y: u32) -> Result<()> {
+    /// Puts the pointer at a point of the screen.
+    pub fn move_pointer(&self, name: &str, x: f64, y: f64) -> Result<()> {
+        let (x, y) = self.pixel_of(name, x, y)?;
         self.input(name, &[pointer(x, y, 0)]).map(drop)
     }
 
-    /// Holds `button` down at one pixel, moves to another, and lets go there.
-    pub fn drag(&self, name: &str, from: (u32, u32), to: (u32, u32), button: Button) -> Result<()> {
+    /// Holds `button` down at one point, moves to another, and lets go there.
+    pub fn drag(&self, name: &str, from: (f64, f64), to: (f64, f64), button: Button) -> Result<()> {
+        let from = self.pixel_of(name, from.0, from.1)?;
+        let to = self.pixel_of(name, to.0, to.1)?;
         let bit = button.bit();
         let mut events = vec![
             pointer(from.0, from.1, 0),
@@ -252,16 +298,16 @@ impl Host {
         self.input(name, &events).map(drop)
     }
 
-    /// Turns the wheel `notches` times, over a pixel of the screen or over its middle.
+    /// Turns the wheel `notches` times, over a point of the screen or over its middle.
     pub fn scroll(
         &self,
         name: &str,
-        at: Option<(u32, u32)>,
+        at: Option<(f64, f64)>,
         direction: Direction,
         notches: u32,
     ) -> Result<()> {
         let (x, y) = match at {
-            Some(at) => at,
+            Some((x, y)) => self.pixel_of(name, x, y)?,
             None => {
                 let size = self.screen_size(name)?;
                 (size.width / 2, size.height / 2)

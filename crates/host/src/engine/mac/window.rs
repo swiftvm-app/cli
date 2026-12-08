@@ -31,15 +31,23 @@ define_class!(
 pub(super) struct Display {
     app: Retained<NSApplication>,
     delegate: Retained<ApplicationDelegate>,
-    _window: Retained<NSWindow>,
+    _window: Option<Retained<NSWindow>>,
 }
 
 impl Display {
-    pub fn open(machine: &VZVirtualMachine, title: &str) -> Result<Self> {
+    /// Opens the machine's native window when `visible`. Otherwise the process only has what
+    /// reads the display and works the mouse and keyboard from outside ([`super::desk`]), which
+    /// takes AppKit on the main thread all the same, as an application of no Dock icon or menu.
+    pub fn open(machine: &VZVirtualMachine, title: &str, visible: bool) -> Result<Self> {
         let main = MainThreadMarker::new()
             .ok_or_else(|| failed("The macOS guest window requires the main thread."))?;
         let app = NSApplication::sharedApplication(main);
-        if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        let policy = if visible {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        if !app.setActivationPolicy(policy) {
             return Err(failed("Could not show the guest window in this login session."));
         }
         let delegate = ApplicationDelegate::alloc(main).set_ivars(Arc::new(AtomicBool::new(false)));
@@ -47,6 +55,14 @@ impl Display {
         let delegate: Retained<ApplicationDelegate> = unsafe { msg_send![super(delegate), init] };
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         app.finishLaunching();
+        super::desk::open(machine)?;
+        if !visible {
+            return Ok(Self {
+                app,
+                delegate,
+                _window: None,
+            });
+        }
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1024.0, 640.0));
         // Safety: AppKit owns the main-thread event handling. The view retains its VM,
         // while Display retains the window and releases it exactly once.
@@ -72,7 +88,7 @@ impl Display {
             Ok(Self {
                 app,
                 delegate,
-                _window: window,
+                _window: Some(window),
             })
         }
     }

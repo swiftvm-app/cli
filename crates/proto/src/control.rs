@@ -87,18 +87,45 @@ pub mod buttons {
     pub const WHEEL_RIGHT: u8 = 64;
 }
 
-/// The size of the guest's screen, in pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The size of the guest's screen, in pixels, and how many of them make a point.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenSize {
     pub width: u32,
     pub height: u32,
+    /// How many pixels of the picture make one point, the unit that people click in. 1 unless
+    /// the guest draws its screen larger than it counts it, as a Retina Mac does. Left out by a
+    /// process of an older build, which means 1.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f64,
+}
+
+impl ScreenSize {
+    /// A screen of `width` by `height` pixels that counts in pixels.
+    pub fn pixels(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            scale: 1.0,
+        }
+    }
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(scale: &f64) -> bool {
+    *scale == 1.0
 }
 
 /// What follows the answer to [`Request::Screenshot`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Screenshot {
     pub width: u32,
     pub height: u32,
+    /// How many pixels make one point, as [`ScreenSize::scale`] says.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f64,
     /// How many bytes of PNG follow.
     pub size: u64,
 }
@@ -119,7 +146,7 @@ pub struct Status {
     pub pid: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,10 +340,22 @@ mod tests {
             serde_json::to_string(&Request::Shares).unwrap(),
             r#"{"request":"shares"}"#
         );
+        let sharp = ScreenSize {
+            scale: 2.0,
+            ..ScreenSize::pixels(2560, 1600)
+        };
+        assert_eq!(
+            serde_json::to_string(&sharp).unwrap(),
+            r#"{"width":2560,"height":1600,"scale":2.0}"#
+        );
+        // A process of an older build says nothing of it.
+        let older: ScreenSize = serde_json::from_str(r#"{"width":4,"height":2}"#).unwrap();
+        assert_eq!(older, ScreenSize::pixels(4, 2));
         let shot = Response {
             screenshot: Some(Screenshot {
                 width: 1280,
                 height: 800,
+                scale: 1.0,
                 size: 9,
             }),
             ..Response::done(None)

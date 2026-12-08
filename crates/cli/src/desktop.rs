@@ -10,12 +10,15 @@ use serde_json::json;
 use crate::{Arguments, Done, invalid, plain};
 
 /// A number of pixels from the screen's left or top edge.
-fn coordinate(word: &str) -> Result<u32> {
-    word.parse().map_err(|_| {
-        invalid(format!(
-            "\"{word}\" isn't a place on the screen: give x and y in pixels."
-        ))
-    })
+fn coordinate(word: &str) -> Result<f64> {
+    word.parse()
+        .ok()
+        .filter(|place: &f64| place.is_finite())
+        .ok_or_else(|| {
+            invalid(format!(
+                "\"{word}\" isn't a place on the screen: give x and y in pixels."
+            ))
+        })
 }
 
 /// The machine, and the words after it.
@@ -113,7 +116,7 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             };
             write_whole(&path, &picture.png)?;
             say(path.display().to_string());
-            Ok(json!({ "path": path, "width": picture.width, "height": picture.height }).into())
+            Ok(json!({ "path": path, "width": picture.width, "height": picture.height, "scale": picture.scale }).into())
         }
         "click" => {
             let arguments = Arguments::parse(words, &["count"], &["right", "middle", "double"])?;
