@@ -26,7 +26,7 @@ uid=$(id -u)
 export XDG_RUNTIME_DIR=/run/user/$uid DISPLAY=:0 XAUTHORITY=/run/user/$uid/Xauthority
 [ ! -S "$XDG_RUNTIME_DIR/bus" ] || export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 [ -S /tmp/.X11-unix/X0 ] || { echo "nobody is logged in at the guest's screen, or it shows no desktop: a machine gets one from a desktop setup script, such as --script xfce." >&2; exit 3; }
-exec python3 -c "$0" "$1"
+exec python3 -c "$0"
 "#;
 
 /// How long asking the desktop may take.
@@ -34,13 +34,7 @@ const PATIENCE: Duration = Duration::from_secs(40);
 
 fn ask(user: &str, request: &serde_json::Value) -> Result<Vec<u8>, Error> {
     let exec = Exec {
-        arguments: vec![
-            "sh".into(),
-            "-c".into(),
-            SESSION.into(),
-            SCRIPT.into(),
-            request.to_string(),
-        ],
+        arguments: vec!["sh".into(), "-c".into(), SESSION.into(), SCRIPT.into()],
         user: user.into(),
         directory: None,
         environment: Default::default(),
@@ -48,7 +42,9 @@ fn ask(user: &str, request: &serde_json::Value) -> Result<Vec<u8>, Error> {
     };
     let mut command = crate::job::command(&exec)?;
     command
-        .stdin(Stdio::null())
+        // What is asked goes in on the standard input, where the text of a field isn't on any
+        // list of the guest's programs and their arguments.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
@@ -58,6 +54,12 @@ fn ask(user: &str, request: &serde_json::Value) -> Result<Vec<u8>, Error> {
         )
     })?;
     let group = child.id() as i32;
+    let mut input = child.stdin.take().expect("piped");
+    let asked = request.to_string();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        _ = input.write_all(asked.as_bytes());
+    });
     let mut output = child.stdout.take().expect("piped");
     let mut errors = child.stderr.take().expect("piped");
     let reading = std::thread::spawn(move || {

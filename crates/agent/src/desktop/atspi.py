@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+# What divides the parts of a key: no name has it.
+SEPARATOR = "\x1f"
 MAX_NODES = 6000
 MAX_CHILDREN = 300
 MAX_DEPTH = 40
@@ -86,16 +88,14 @@ class Reader:
             self.truncated = True
             return None
         self.count += 1
-        entry = {"id": identifier, "role": node.get_role_name() or ""}
+        entry = {"role": node.get_role_name() or ""}
         name = node.get_name()
         if name:
             entry["name"] = name[:MAX_TEXT]
-        try:
-            accessible_id = node.get_accessible_id()
-            if accessible_id:
-                entry["identifier"] = accessible_id
-        except Exception:
-            pass
+        accessible_id = self.accessible_id(node)
+        if accessible_id:
+            entry["identifier"] = accessible_id
+        entry["id"] = self.key(node, identifier)
         description = node.get_description()
         if description:
             entry["description"] = description[:MAX_TEXT]
@@ -127,6 +127,18 @@ class Reader:
         if children:
             entry["children"] = children
         return entry
+
+    def accessible_id(self, node):
+        try:
+            return node.get_accessible_id() or ""
+        except Exception:
+            return ""
+
+    def key(self, node, path):
+        """Where a part is, and what it is there: its role, its name and its identifier. A place
+        can change hands under a window that opens or closes, so an action asks that what it
+        finds there is the same, and never acts on whatever has taken that place."""
+        return SEPARATOR.join([path, node.get_role_name() or "", (node.get_name() or "")[:64], self.accessible_id(node)])
 
     def value(self, node):
         try:
@@ -185,9 +197,10 @@ class Reader:
             self.notes.append("This desktop is Wayland: it doesn't say where its parts are, so only the pixels do.")
         return {"applications": applications, "truncated": self.truncated, "notes": self.notes}
 
-    def find(self, identifier):
-        first, *steps = str(identifier).split("/")
-        gone = "Nothing on the screen has the id %s any more. Read the tree again." % str(identifier)[:64]
+    def find(self, key):
+        path, *said = str(key).split(SEPARATOR)
+        first, *steps = path.split("/")
+        gone = "Nothing on the screen has the id %s any more. Read the tree again." % path[:64]
         node = next((application for application, name in self.applications() if name == first), None)
         if node is None:
             fail(gone)
@@ -197,6 +210,8 @@ class Reader:
             node = node.get_child_at_index(int(step))
             if node is None:
                 fail(gone)
+        if len(said) == 3 and said != [node.get_role_name() or "", (node.get_name() or "")[:64], self.accessible_id(node)]:
+            fail(gone)
         return node
 
     def act(self, request):
@@ -242,7 +257,7 @@ class Reader:
 
 
 def main():
-    request = json.loads(sys.argv[1])
+    request = json.loads(sys.stdin.read())
     turn_accessibility_on()
     reader = Reader()
     if request.get("do") == "tree":

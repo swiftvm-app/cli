@@ -373,7 +373,7 @@ impl Reader {
         self.count += 1;
         let (facts, incomplete) = Facts::read(&values);
         self.truncated |= incomplete;
-        let mut part = facts.part(format!("{path}@{}", facts.role), active);
+        let mut part = facts.part(key_of(path, &facts), active);
         if facts.is_text() && !element.is_settable("AXValue") {
             part.states.retain(|state| state != "editable");
         }
@@ -417,10 +417,41 @@ struct Found {
     name: String,
 }
 
-/// What a key says: the process, the way down by children's indexes, and the role it ended on.
-fn parse_key(key: &str) -> Option<(i32, Vec<usize>, Option<&str>)> {
-    let (path, role) = match key.split_once('@') {
-        Some((path, role)) => (path, Some(role)),
+/// The key that names a part: where it is, by the process and the way down by children's
+/// indexes, and what it is there, by its role, its name and its identifier. Where it is can
+/// change under a window that opens or closes, so an action asks that what it finds there is
+/// the same, and never acts on whatever has taken that place.
+fn key_of(path: &str, facts: &Facts) -> String {
+    let name = facts.title.as_ref().or(facts.description.as_ref());
+    format!(
+        "{path}@{}{SEPARATOR}{}{SEPARATOR}{}",
+        facts.role,
+        clipped(name.map_or("", String::as_str)),
+        facts.identifier.as_deref().unwrap_or("")
+    )
+}
+
+/// What divides the role, the name and the identifier in a key: no name has it.
+const SEPARATOR: char = '\u{1f}';
+
+/// The part of a name that a key keeps.
+fn clipped(name: &str) -> String {
+    name.chars().take(64).collect()
+}
+
+/// What a key says of a part: where it is, and what it is there.
+#[derive(Debug, PartialEq)]
+struct Key<'a> {
+    process: i32,
+    way: Vec<usize>,
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    identifier: Option<&'a str>,
+}
+
+fn parse_key(key: &str) -> Option<Key<'_>> {
+    let (path, rest) = match key.split_once('@') {
+        Some((path, rest)) => (path, Some(rest)),
         None => (key, None),
     };
     let mut steps = path.split('/');
@@ -428,7 +459,14 @@ fn parse_key(key: &str) -> Option<(i32, Vec<usize>, Option<&str>)> {
     let way = steps
         .map(|step| step.parse().ok())
         .collect::<Option<Vec<usize>>>()?;
-    Some((process, way, role))
+    let mut said = rest.into_iter().flat_map(|rest| rest.split(SEPARATOR));
+    Some(Key {
+        process,
+        way,
+        role: said.next(),
+        name: said.next(),
+        identifier: said.next(),
+    })
 }
 
 fn gone(key: &str) -> Error {
@@ -436,13 +474,24 @@ fn gone(key: &str) -> Error {
         ErrorCode::NotFound,
         format!(
             "Nothing on the screen has the id “{}” any more. Read the desktop again.",
-            key.chars().take(64).collect::<String>()
+            key.split(SEPARATOR)
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect::<String>()
         ),
     )
 }
 
 fn find(key: &str) -> Result<Found, Error> {
-    let (process, way, role) = parse_key(key).ok_or_else(|| gone(key))?;
+    let Key {
+        process,
+        way,
+        role,
+        name: said_name,
+        identifier: said_identifier,
+    } = parse_key(key).ok_or_else(|| gone(key))?;
     let mut element = Element::application(process);
     element.patience(PATIENCE);
     for index in way {
@@ -471,6 +520,17 @@ fn find(key: &str) -> Result<Found, Error> {
                 .filter(|text| !text.is_empty())
         })
         .unwrap_or_default();
+    // The same role in the same place, and another part: a sibling has taken its place.
+    let identifier = element
+        .attribute("AXIdentifier")
+        .ok()
+        .and_then(|value| value.text())
+        .unwrap_or_default();
+    if said_name.is_some_and(|said| said != clipped(&name))
+        || said_identifier.is_some_and(|said| said != identifier)
+    {
+        return Err(gone(key));
+    }
     Ok(Found {
         element,
         process,
@@ -695,15 +755,24 @@ mod tests {
 
     #[test]
     fn a_key_says_where_to_look_and_what_to_find() {
+        let key = |process, way: Vec<usize>, role, name, identifier| {
+            Some(Key {
+                process,
+                way,
+                role,
+                name,
+                identifier,
+            })
+        };
         assert_eq!(
-            parse_key("412/0/3/1@AXButton"),
-            Some((412, vec![0, 3, 1], Some("AXButton")))
+            parse_key("412/0/3/1@AXButton\u{1f}Save\u{1f}save-1"),
+            key(412, vec![0, 3, 1], Some("AXButton"), Some("Save"), Some("save-1"))
         );
         assert_eq!(
-            parse_key("412@AXApplication"),
-            Some((412, vec![], Some("AXApplication")))
+            parse_key("412@AXApplication\u{1f}\u{1f}"),
+            key(412, vec![], Some("AXApplication"), Some(""), Some(""))
         );
-        assert_eq!(parse_key("412/2"), Some((412, vec![2], None)));
+        assert_eq!(parse_key("412/2"), key(412, vec![2], None, None, None));
         for wrong in ["", "x/1", "0/1", "-4/1", "5/a", "5//1", "5/-1"] {
             assert_eq!(parse_key(wrong), None, "{wrong:?}");
         }
