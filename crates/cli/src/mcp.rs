@@ -616,17 +616,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
         }
         "wait" => {
             // A condition is waited for in the guest's accessibility and the screen's pixels.
-            let wait = [
-                (
-                    "text",
-                    host::elements::Wait::Text as fn(String) -> host::elements::Wait,
-                ),
-                ("gone", host::elements::Wait::Gone),
-                ("id", host::elements::Wait::Id),
-                ("idGone", host::elements::Wait::IdGone),
-            ]
-            .into_iter()
-            .find_map(|(field, make)| string(fields, field).map(make));
+            let wait = condition(fields)?;
             if let Some(wait) = wait {
                 let seconds = fields
                     .get("timeout")
@@ -897,6 +887,26 @@ fn clipboard(host: &Host, machine: &str, arguments: &Map<String, Value>) -> Resu
     }
 }
 
+/// What `vm_wait` is asked to wait for: none of them, or one.
+fn condition(fields: &Map<String, Value>) -> Result<Option<host::elements::Wait>, String> {
+    let mut waits = [
+        (
+            "text",
+            host::elements::Wait::Text as fn(String) -> host::elements::Wait,
+        ),
+        ("gone", host::elements::Wait::Gone),
+        ("id", host::elements::Wait::Id),
+        ("idGone", host::elements::Wait::IdGone),
+    ]
+    .into_iter()
+    .filter_map(|(field, make)| string(fields, field).map(make))
+    .collect::<Vec<_>>();
+    if waits.len() > 1 {
+        return Err("Wait for text, gone, id or idGone, one at a time.".to_string());
+    }
+    Ok(waits.pop())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,6 +995,18 @@ mod tests {
         assert!(failed.get("error").is_none());
         assert_eq!(failed["result"]["isError"], true);
         assert_eq!(failed["result"]["content"][0]["text"], "No store here.");
+    }
+
+    #[test]
+    fn a_wait_has_one_condition_at_most() {
+        let fields = |value: Value| value.as_object().unwrap().clone();
+        assert!(matches!(condition(&fields(json!({}))), Ok(None)));
+        assert!(matches!(
+            condition(&fields(json!({"gone": "Saving"}))),
+            Ok(Some(host::elements::Wait::Gone(_)))
+        ));
+        assert!(condition(&fields(json!({"text": "a", "gone": "b"}))).is_err());
+        assert!(condition(&fields(json!({"id": "a", "idGone": "b"}))).is_err());
     }
 
     #[test]
