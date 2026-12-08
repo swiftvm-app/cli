@@ -560,36 +560,34 @@ impl Found {
 /// items.
 const MENU_HOLDERS: [&str; 3] = ["AXPopUpButton", "AXMenuButton", "AXMenuBarItem"];
 
-/// Opens the menu of what has the keyboard, or of the menu bar item that `key` names when the
-/// keyboard is on something that has none: asked of the system, not of what was done before.
+/// Opens the menu of the menu bar item that `key` names, which `focus` chose: the keyboard is
+/// never on it, so what the system says has it is not asked first. Without one, of what has the
+/// keyboard, as the system says now and not as it was said before.
 fn show_menu(key: &str) -> Result<(), Error> {
-    let system = Element::system_wide();
-    system.patience(PATIENCE);
-    let focused = system
-        .attribute("AXFocusedUIElement")
-        .ok()
-        .map(Element::from)
-        .and_then(|element| {
-            let role = element.attribute("AXRole").ok().and_then(|role| role.text())?;
-            MENU_HOLDERS.contains(&role.as_str()).then_some(element)
-        });
-    let element = match focused {
-        Some(element) => element,
-        None if !key.is_empty() => {
-            let chosen = find(key)?;
-            if chosen.role != "AXMenuBarItem" {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "What has the keyboard has no menu to open.",
-                ));
-            }
-            chosen.element
-        }
+    let chosen =
+        if key.is_empty() { None } else { find(key).ok() }.filter(|chosen| chosen.role == "AXMenuBarItem");
+    let element = match chosen {
+        Some(chosen) => chosen.element,
         None => {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "What has the keyboard has no menu to open.",
-            ));
+            let system = Element::system_wide();
+            system.patience(PATIENCE);
+            system
+                .attribute("AXFocusedUIElement")
+                .ok()
+                .map(Element::from)
+                .filter(|element| {
+                    element
+                        .attribute("AXRole")
+                        .ok()
+                        .and_then(|role| role.text())
+                        .is_some_and(|role| MENU_HOLDERS.contains(&role.as_str()))
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unsupported,
+                        "What has the keyboard has no menu to open.",
+                    )
+                })?
         }
     };
     ["AXShowMenu", "AXPress"]

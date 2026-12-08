@@ -25,6 +25,9 @@ const SETTINGS: [&str; 2] = ["System Settings", "System Preferences"];
 /// What asks for a password, where it isn't a part of the settings' window.
 const PASSWORD: [&str; 3] = ["SecurityAgent", "authorizationhost", "coreautha"];
 
+/// The program of the login window.
+const LOGIN: &str = "loginwindow";
+
 /// The settings were opened here, and are this's to close again.
 static OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -45,11 +48,14 @@ pub fn trust(request: &Trust) -> Result<Trusted, Error> {
 
 /// Where things are as the system says without being asked.
 pub fn state() -> Trusted {
-    let (settings, sheet) = frames(&ax::windows());
+    let windows = ax::windows();
+    let (settings, sheet, question) = frames(&windows);
     Trusted {
         accessibility: ax::is_trusted(false),
         settings,
         sheet,
+        question,
+        login_window: Some(login_in_front(&windows)),
         display: Some(ax::display()),
         session: true,
         logged_in: true,
@@ -63,8 +69,8 @@ fn ask() -> Result<(), Error> {
     // Asking is what puts this program on the settings' list.
     ax::is_trusted(true);
     dismiss_question(Duration::from_secs(3));
-    let (settings, sheet) = frames(&ax::windows());
-    if sheet {
+    let (settings, sheet, question) = frames(&ax::windows());
+    if sheet || question.is_some() {
         // A password is being asked for: the page is where the question is about.
         return Ok(());
     }
@@ -143,11 +149,13 @@ fn points(window: &Window) -> [i64; 4] {
     .map(|number| number.round() as i64)
 }
 
-/// The settings' window, and whether what is in front of everything on the screen is a question
-/// that wants a password: of the windows from the front to the back. What the settings put in
-/// front of their window, when they ask, is smaller than it and comes before it. A question
-/// that something else is in front of isn't the one to type a password to.
-fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool) {
+/// The settings' window, whether what is in front of everything on the screen is a question
+/// that wants a password, and where a window of the settings that may be one is: of the windows
+/// from the front to the back. The question is a window of the system's own program for it, which
+/// has a layer of its own; a smaller window of the settings in front of theirs is no more than a
+/// candidate, as a window says nothing of what it asks. A question that something else is in
+/// front of isn't the one to type a password to.
+fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool, Option<[i64; 4]>) {
     let own: Vec<&Window> = windows
         .iter()
         .filter(|window| window.layer == 0 && SETTINGS.contains(&window.owner.as_str()))
@@ -159,12 +167,22 @@ fn frames(windows: &[Window]) -> (Option<[i64; 4]>, bool) {
     let front = windows
         .iter()
         .find(|window| window.layer == 0 || PASSWORD.contains(&window.owner.as_str()));
-    let sheet = front.is_some_and(|front| {
-        PASSWORD.contains(&front.owner.as_str())
-            || (SETTINGS.contains(&front.owner.as_str())
-                && main.is_some_and(|main| front.bounds != main.bounds))
-    });
-    (main.map(points), sheet)
+    let sheet = front.is_some_and(|front| PASSWORD.contains(&front.owner.as_str()));
+    let question = front
+        .filter(|front| {
+            SETTINGS.contains(&front.owner.as_str()) && main.is_some_and(|main| front.bounds != main.bounds)
+        })
+        .map(points);
+    (main.map(points), sheet, question)
+}
+
+/// Whether the login window is what is in front: it is on the screen, and no window of anything
+/// else is in front of it.
+fn login_in_front(windows: &[Window]) -> bool {
+    windows
+        .iter()
+        .find(|window| window.layer == 0 || window.owner == LOGIN)
+        .is_some_and(|front| front.owner == LOGIN)
 }
 
 #[cfg(test)]
@@ -186,7 +204,7 @@ mod tests {
 
     #[test]
     fn the_settings_are_the_biggest_of_their_windows() {
-        let (settings, sheet) = frames(&[
+        let (settings, sheet, _) = frames(&[
             window("Dock", 20, [0.0, 700.0, 1024.0, 60.0]),
             window("System Settings", 0, [200.4, 100.0, 700.0, 500.6]),
             window("Safari", 0, [0.0, 0.0, 1024.0, 768.0]),
@@ -196,18 +214,33 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_window_in_front_of_the_settings_is_a_question() {
-        let (settings, sheet) = frames(&[
+    fn a_smaller_window_of_the_settings_in_front_of_theirs_is_only_a_candidate() {
+        let (settings, sheet, question) = frames(&[
             window("System Settings", 0, [300.0, 200.0, 260.0, 220.0]),
             window("System Settings", 0, [200.0, 100.0, 700.0, 500.0]),
         ]);
         assert_eq!(settings, Some([200, 100, 700, 500]));
-        assert!(sheet);
+        assert!(!sheet);
+        assert_eq!(question, Some([300, 200, 260, 220]));
+    }
+
+    #[test]
+    fn the_login_window_is_in_front_when_nothing_else_is() {
+        assert!(login_in_front(&[
+            window("Window Server", 25, [0.0, 0.0, 1024.0, 30.0]),
+            window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
+        ]));
+        assert!(!login_in_front(&[
+            window("TextEdit", 0, [0.0, 0.0, 600.0, 400.0]),
+            window("loginwindow", 0, [0.0, 0.0, 1024.0, 768.0]),
+        ]));
+        assert!(!login_in_front(&[window("Safari", 0, [0.0, 0.0, 10.0, 10.0])]));
+        assert!(!login_in_front(&[]));
     }
 
     #[test]
     fn a_password_question_of_the_system_is_one_too() {
-        let (_, sheet) = frames(&[
+        let (_, sheet, _) = frames(&[
             window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
             window("System Settings", 0, [200.0, 100.0, 700.0, 500.0]),
         ]);
@@ -216,13 +249,13 @@ mod tests {
 
     #[test]
     fn a_question_with_another_window_in_front_is_not_one_to_answer() {
-        let (_, sheet) = frames(&[
+        let (_, sheet, _) = frames(&[
             window("TextEdit", 0, [0.0, 0.0, 600.0, 400.0]),
             window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
         ]);
         assert!(!sheet);
         // The menu bar and the Dock are in front of everything and are no window to type to.
-        let (_, sheet) = frames(&[
+        let (_, sheet, _) = frames(&[
             window("Window Server", 25, [0.0, 0.0, 1024.0, 30.0]),
             window("SecurityAgent", 0, [300.0, 200.0, 260.0, 220.0]),
         ]);
@@ -233,8 +266,8 @@ mod tests {
     fn no_settings_open_is_no_frame() {
         assert_eq!(
             frames(&[window("Safari", 0, [0.0, 0.0, 10.0, 10.0])]),
-            (None, false)
+            (None, false, None)
         );
-        assert_eq!(frames(&[]), (None, false));
+        assert_eq!(frames(&[]), (None, false, None));
     }
 }

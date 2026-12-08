@@ -64,9 +64,20 @@ pub struct Trusted {
     /// The window of System Settings, if it is open: its left, top, width and height in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<[i64; 4]>,
-    /// A question that wants the account's password is on the screen.
+    /// A question that wants the account's password is on the screen, and is what is in front:
+    /// the window of the system's own program for it (SecurityAgent, authorizationhost or
+    /// coreautha).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sheet: bool,
+    /// A window of the settings that is smaller than theirs, and in front of it, where it is:
+    /// possibly a question for a password, which a window of the settings can't be known to be
+    /// by what this sees of it. The host looks at what it shows before it types anything there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<[i64; 4]>,
+    /// What is in front on the screen is the login window. `None` for an agent that doesn't say,
+    /// which is too old to be told where a password is typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_window: Option<bool>,
     /// The size of the main display in points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<[i64; 2]>,
