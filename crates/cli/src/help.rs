@@ -191,7 +191,7 @@ const GROUPS: &[(&str, &[Entry])] = &[
             (
                 "set",
                 "<machine> <target> <text>",
-                "Replace what a text field holds, as a person would: it takes the keyboard and its text is replaced, which is checked. '' empties it.",
+                "Replace what a text field holds. The guest's accessibility puts the text in where the field takes a value; where it doesn't, the field is given the keyboard, all of it is selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and the text is typed over it. It reads the field again and fails if it holds something else. '' empties it.",
             ),
             (
                 "until",
@@ -479,8 +479,8 @@ fn chaining_section(ui: Ui) -> String {
         "Chaining",
         ui.wrap(
             "--then <command> [arguments] follows with another step of look, click, move, drag, scroll, focus, set, until, type, key, open, clipboard or screenshot, for the same machine, in the same process, so that the numbers of one look are what they were for the next. Steps run in order until one fails. With --json, one document has the result of each step in steps, and the error and the step it came from if one failed. A -- ends the words of a step, --then included.",
-            "",
-            "",
+            "  ",
+            "  ",
         ),
     )
 }
@@ -694,18 +694,28 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 ),
             ));
             sections.push(targets_section(ui));
+            sections.push(chaining_section(ui));
+            sections.push(exit_section(ui));
             sections.push(section(
                 ui,
                 "Example",
                 [
                     invocation(ui, "look", "dev --app TextEdit"),
-                    invocation(ui, "click", "dev 12 --then type hello --then key Return --then look --changes"),
+                    invocation(
+                        ui,
+                        "click",
+                        "dev 12 --then type hello --then key Return --then look --changes",
+                    ),
                 ]
                 .join("\n"),
             ));
         }
         "click" | "move" | "drag" | "scroll" | "focus" | "set" => {
             sections.push(targets_section(ui));
+            sections.push(chaining_section(ui));
+            sections.push(exit_section(ui));
+        }
+        "type" | "key" | "open" | "clipboard" | "screenshot" => {
             sections.push(chaining_section(ui));
             sections.push(exit_section(ui));
         }
@@ -721,24 +731,27 @@ pub fn page(ui: Ui, topic: &[String]) -> Result<String> {
                 ui,
                 "Example",
                 [
-                    invocation(ui, "click", "dev '#settings-save' --then until --id-gone settings-save"),
+                    invocation(
+                        ui,
+                        "click",
+                        "dev '#settings-save' --then until --id-gone settings-save",
+                    ),
                     invocation(ui, "until", "dev --text \"Saved\" --timeout 10"),
                 ]
                 .join("\n"),
             ));
         }
-        "wait" => sections.push(ui.wrap(
-            "wait is for the machine: it returns once the guest has booted and its setup is done. until is for its screen: it returns once something shows or goes.",
-            "",
-            "",
-        )),
         "allow" => {
             sections.push(ui.wrap(
                 "macOS lets a program read what is on a screen as a tree of its parts, and work it, only when someone at that screen allows it in System Settings and gives the account's password. This does what that someone would: it opens the list of what may do so, turns the switch on for the guest tools, and types the password where macOS asks for it, using the machine's screen and keyboard. It checks with the guest tools that it took. Screen Recording is not asked for: macOS doesn't let a program ask for it, and the screen is read from the host. Only a Mac asks. Creating a Mac with --password does this when its setup is done, so a machine made from an image saved from it needs nothing.",
                 "",
                 "",
             ));
-            sections.push(section(ui, "Example", invocation(ui, "allow", "dev --password secret")));
+            sections.push(section(
+                ui,
+                "Example",
+                invocation(ui, "allow", "dev --password secret"),
+            ));
         }
         "exec" => sections.push(section(ui, "Example", invocation(ui, "exec", "dev -- uname -a"))),
         "mcp" => {

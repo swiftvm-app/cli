@@ -129,7 +129,7 @@ svm look dev
 svm click dev File --then look --changes     # open a menu, and show only what changed
 svm click dev 22                             # by number from the last look
 svm click dev '#settings-save'               # by accessibility id, exact
-svm focus dev 28 --then key dev Return       # give the keyboard to a part, then press a key
+svm focus dev 28 --then key Return           # give the keyboard to a part, then press a key
 svm set dev 28 "hello"                       # replace what a text field holds
 svm until dev --text "Saved" --timeout 10    # wait for the screen, not the machine
 ```

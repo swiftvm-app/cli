@@ -42,7 +42,7 @@ svm <command> [arguments] --json
 | `timed-out` | It took longer than it was given |
 | `ambiguous` | A text or an id on a guest's screen fits several elements, and nothing was done. The message lists their numbers. Exit status 1 |
 | `in-use` | An image that machines or other images are built on |
-| `limit` | A limit of this computer that frees up when something stops. A third Mac `start`ed while two run: try again once one has stopped. Exit status 1 |
+| `limit` | A limit of this computer that frees up when something stops. A third Mac `start`ed while two run: try again once one has stopped. Exit status 1, except in the commands of [the desktop](#the-desktop), where it is 125 |
 
 Treat a code you don't know as a failure. Newer versions may add codes.
 
@@ -262,13 +262,13 @@ An `Element`: `{"number": 12, "role": "button", "label": "Save", "id": "settings
 | `drag` | `{"dragged": {"from": [x, y], "to": [x, y]}, "from": Element, "to": Element}` |
 | `scroll` | `{"scrolled": "down", "notches": 3, "element": Element}` |
 | `focus` | `{"focused": [x, y], "element": Element}` |
-| `set` | `{"set": <characters>, "element": Element}` |
+| `set` | `{"set": <characters>, "element": Element}`. Where the guest's accessibility won't take the value, the field is given the keyboard, selected with the guest's own chord (command-a on a Mac, control-a elsewhere) and typed into, or cleared with Delete for `''`, and read again: `guest` if it holds something else. An element read off the pixels has no field to set: `not-found` |
 | `until` | `{"until": "“Saved” is on the screen after 1.2 s", "seconds": 1.2}`. Exit status 124 and `{"error": {"code": "timed-out", ...}}` when it ran out of time |
 | `allow <machine> --password <password>` | `{"allowed": "<machine>"}`. Reports progress on standard error: `{"progress": "allowing", "step": "..."}`. A guest that isn't a Mac is `unsupported` |
 
 **Chaining.** `--then <command> [arguments]` follows a step with another, for the same machine, in one process. The result is one document, `{"steps": [Result, ...]}`, each with `"command"` added. A step that fails ends the chain: `{"steps": [...done], "failed": <index>, "error": Error}`.
 
-**Exit status.** 0: done. 1: a step failed. 2: the command line was wrong, and nothing was done. 124: `until` ran out of time. 125: the machine couldn't be asked: it isn't running (`not-running`), its screen or agent said something that wasn't understood (`protocol`), or the engine or this computer can't do it (`unsupported`, `engine`, `limit`).
+**Exit status.** 0: done. 1: a step failed, whatever it was about: nothing matched, an element was off the screen, a key wasn't one, or the guest said no. A step that fails ends a chain with 1 and says what the steps before it did. 2: the command line was wrong, found before any step ran, and nothing was done. 124: an `until` step ran out of time, and nothing else does. 125: the machine couldn't be asked: it doesn't exist (`not-found`) or isn't running (`not-running`), its screen or agent said something that wasn't understood (`protocol`), or the engine or this computer can't do it (`unsupported`, `engine`, `limit`). `allow` ends the same way. `look --ocr` on a computer that can't read pictures is `unsupported`, and says what to install.
 
 **Reading.** The tree comes from the guest's accessibility through its agent: AX on macOS, UI Automation on Windows, AT-SPI on Linux. Where it says nothing, the pixels are read (`ocr` elements): with Vision on a Mac host, with `tesseract` on another one if it is installed. `until` reads text from both, and only while the screen is still. A Mac guest answers only once the agent has been allowed (`allow`): until then `look` says so in `notes` and shows what the pixels say. So does a machine at a login screen: nobody is logged in there, and a new Mac or Windows machine signs its account in by itself. On a Windows machine the picture comes from QEMU's `screendump`, which needs a QEMU built with pixman: the QEMU that `svm` downloads (11.1.4-2) has it. A machine still running 11.1.4-1, or a `SVM_QEMU` without pixman, answers `engine` ("This machine runs a QEMU that can't dump its screen…"): stop and start the machine, or point `SVM_QEMU` at a build with pixman.
 
