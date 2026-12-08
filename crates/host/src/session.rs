@@ -218,12 +218,18 @@ impl Session<'_> {
             acted: self.link.acted,
         };
         if let Ok(bytes) = serde_json::to_vec(&kept) {
-            // Kept for the commands that follow: not being able to is no failure of this one.
-            _ = fs::write(&self.file, bytes);
+            // Kept for the commands that follow: not being able to is no failure of this one. It
+            // is written beside the file and moved over it, so that a command that starts while
+            // another writes reads one whole state or the other.
+            let new = self.file.with_extension(format!("{}.new", std::process::id()));
+            if fs::write(&new, bytes).is_ok() && fs::rename(&new, &self.file).is_err() {
+                _ = fs::remove_file(&new);
+            }
         }
     }
 
-    fn acted(&mut self) {
+    /// Notes that something was done to the screen, which a look that follows waits out.
+    pub fn acted(&mut self) {
         self.link.acted = Some(now_ms());
         self.save();
     }
@@ -350,8 +356,8 @@ impl Session<'_> {
         let located = self.locate(target)?;
         let Some(key) = located.entry.as_ref().and_then(|entry| entry.key.clone()) else {
             return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "That was read off the screen's pixels, and nothing in the guest tells what it is: click on it and type instead.",
+                ErrorCode::NotFound,
+                "That was read off the screen's pixels, and nothing in the guest tells what it is, so there is no field to set: click on it and type instead.",
             ));
         };
         self.link.job(Job::Act(Act {

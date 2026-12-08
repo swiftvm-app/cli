@@ -485,6 +485,51 @@ fn allow_needs_a_mac_and_its_password() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(value["error"]["code"], "invalid-argument");
     let (output, value) = run("allow-gone", &["allow", "nothing", "--password", "x", "--json"]);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(125));
     assert_eq!(value["error"]["code"], "not-found");
+}
+
+/// A machine that is made and isn't running.
+fn stopped(test: &str, os: &str) -> PathBuf {
+    let store = folder(test);
+    let machine = store.join("home/machines/idle");
+    std::fs::create_dir_all(&machine).unwrap();
+    let config = json!({
+        "version": 1, "id": "idle", "image": "debian-13", "name": "idle", "arch": "arm64", "os": os,
+        "cpus": 2, "memory": 1073741824, "disk": {"file": "disk.raw", "format": "raw", "size": 1048576},
+        "mac_address": "02:00:00:00:00:01", "user": "dev", "created": 0
+    });
+    std::fs::write(machine.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    store
+}
+
+#[test]
+fn a_stopped_machine_can_no_more_be_asked_than_a_missing_one() {
+    let store = stopped("stopped", "linux");
+    let status = |words: &[&str]| {
+        let output = command(&store, words).output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value["error"]["code"].clone())
+    };
+    for words in [
+        vec!["look", "idle", "--json"],
+        vec!["click", "idle", "12", "--json"],
+        vec!["type", "idle", "hello", "--json"],
+        vec!["key", "idle", "Return", "--json"],
+        vec!["until", "idle", "--text", "a", "--timeout", "1", "--json"],
+    ] {
+        let (status, code) = status(&words);
+        assert_eq!((status, &code), (Some(125), &json!("not-running")), "{words:?}");
+    }
+    std::fs::remove_dir_all(store).unwrap();
+    let store = stopped("stopped-mac", "macos");
+    let output = command(&store, &["allow", "idle", "--password", "x", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (output.status.code(), &value["error"]["code"]),
+        (Some(125), &json!("not-running"))
+    );
+    std::fs::remove_dir_all(store).unwrap();
 }

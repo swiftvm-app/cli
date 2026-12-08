@@ -33,12 +33,13 @@ pub const COMMANDS: &[&str] = &[
     "screenshot",
 ];
 
-/// The exit status of an error that ended a step: 124 for a wait that ran out of time, 125 for
-/// what couldn't be asked at all, and 1 for a step that failed.
-pub fn status_of(error: &Error) -> u8 {
+/// The exit status of an error that ended `step`: 124 if a wait ran out of time, and only that
+/// does, 125 for what couldn't be asked at all, and 1 for a step that failed, whatever it was
+/// about. An argument that was wrong is a usage error, and ends the command with 2 before any
+/// step runs: it isn't this.
+pub fn status_of(error: &Error, step: &Step) -> u8 {
     match error.code {
-        ErrorCode::InvalidArgument => 2,
-        ErrorCode::TimedOut => TIMED_OUT,
+        ErrorCode::TimedOut if matches!(step, Step::Until { .. }) => TIMED_OUT,
         ErrorCode::NotRunning
         | ErrorCode::Protocol
         | ErrorCode::Unsupported
@@ -354,10 +355,30 @@ pub fn parse(command: &str, words: &[String]) -> Result<Step> {
                 timeout,
             })
         }
-        "type" | "key" | "open" | "clipboard" | "screenshot" => Ok(Step::Plain {
-            command: command.to_string(),
-            words: words.to_vec(),
-        }),
+        "type" | "key" | "open" | "clipboard" | "screenshot" => {
+            // What is wrong with the words is found before anything is done, not after.
+            let arguments = Arguments::parse(words, &[], &[])?;
+            let given = arguments.positional.len();
+            let said = match command {
+                "type" => given + arguments.rest.len() >= 1,
+                "key" => given >= 1,
+                "open" => given == 1,
+                "screenshot" => given <= 1,
+                _ => true,
+            };
+            if !said {
+                return Err(invalid(match command {
+                    "type" => "Say what to type: type <machine> <text>.",
+                    "key" => "Say which keys: key <machine> Return, or ctrl+s.",
+                    "open" => "Say what to open: an application, a file or a URL.",
+                    _ => "A screenshot goes to one file.",
+                }));
+            }
+            Ok(Step::Plain {
+                command: command.to_string(),
+                words: words.to_vec(),
+            })
+        }
         _ => Err(invalid(format!("\"{command}\" can't follow --then."))),
     }
 }
@@ -736,6 +757,11 @@ impl<'a> Run<'a> {
                 let mut all = vec![self.machine.clone()];
                 all.extend(words.iter().cloned());
                 let done = desktop::run(command, &all, self.json)?;
+                // What was typed or pressed or opened shows on the screen a moment later, which
+                // a look that follows in the chain waits for.
+                if command != "screenshot" {
+                    self.session()?.acted();
+                }
                 Ok(done.result)
             }
         }
@@ -763,6 +789,11 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
         Ok(host) => host,
         Err(error) => return Ok(failed(&error, Vec::new(), None, json, chained, COULD_NOT_ASK)),
     };
+    // A machine that isn't there can't be asked, whatever the step: the steps' own not-found
+    // is about something on its screen.
+    if let Err(error) = host.machine(&machine) {
+        return Ok(refused(&error, json, chained));
+    }
     let mut running = Run {
         host: &host,
         machine,
@@ -780,13 +811,10 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                 done.push(result);
             }
             Err(error) => {
-                if error.code == ErrorCode::InvalidArgument {
-                    return Err(error);
-                }
                 let status = if running.unreachable {
                     COULD_NOT_ASK
                 } else {
-                    status_of(&error)
+                    status_of(&error, step)
                 };
                 return Ok(failed(&error, done, Some(index), json, chained, status));
             }
@@ -797,6 +825,18 @@ pub fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
     } else {
         Ok(done.pop().unwrap_or(Value::Null).into())
     }
+}
+
+/// How a command ends that couldn't ask the machine at all, as a machine that doesn't exist.
+pub fn refused(error: &Error, json: bool, chained: bool) -> Done {
+    failed(
+        error,
+        Vec::new(),
+        chained.then_some(0),
+        json,
+        chained,
+        COULD_NOT_ASK,
+    )
 }
 
 /// How a command ends that didn't: the error, and what the steps before it did.

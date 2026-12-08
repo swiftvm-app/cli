@@ -918,6 +918,14 @@ pub struct Found {
     pub notes: Vec<String>,
 }
 
+/// What `--ocr` says on a computer that can't read pictures.
+fn no_ocr() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "This computer can't read the text of a picture of the screen. Install tesseract (brew install tesseract, apt install tesseract-ocr) and try again: a Mac has no need of it.",
+    )
+}
+
 fn problem_line(problem: &str) -> String {
     shown_line(problem, 200)
 }
@@ -966,9 +974,8 @@ impl Look {
         if options.ocr || readable < 3 {
             match source.ocr(options.region) {
                 Some(lines) => entries = merge_ocr(&lines, &entries),
-                None if options.ocr => {
-                    notes.push("the screen's pixels couldn't be read on this computer".into())
-                }
+                // Asked for, and not to be had: a note would look like a screen with no text.
+                None if options.ocr => return Err(no_ocr()),
                 None => {}
             }
         }

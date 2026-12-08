@@ -386,17 +386,46 @@ fn a_look_in_json_is_one_object() {
 #[test]
 fn exit_statuses_say_how_a_command_ended() {
     let error = |code| host::Error::new(code, "x");
-    assert_eq!(status_of(&error(ErrorCode::InvalidArgument)), 2);
-    assert_eq!(status_of(&error(ErrorCode::TimedOut)), 124);
+    let wait = parse("until", &words("--text a")).unwrap();
+    let click = parse("click", &words("12")).unwrap();
+    // Only a wait ends with 124, and only when it ran out of time.
+    assert_eq!(status_of(&error(ErrorCode::TimedOut), &wait), 124);
+    assert_eq!(status_of(&error(ErrorCode::TimedOut), &click), 1);
+    // A run-time argument that was wrong is a failed step, not a usage error.
+    for step in [&wait, &click] {
+        assert_eq!(status_of(&error(ErrorCode::InvalidArgument), step), 1);
+    }
     for code in [
         ErrorCode::NotRunning,
         ErrorCode::Protocol,
         ErrorCode::Unsupported,
         ErrorCode::Engine,
+        ErrorCode::Limit,
     ] {
-        assert_eq!(status_of(&error(code)), 125, "{code:?}");
+        assert_eq!(status_of(&error(code), &click), 125, "{code:?}");
     }
     for code in [ErrorCode::NotFound, ErrorCode::Ambiguous, ErrorCode::Guest] {
-        assert_eq!(status_of(&error(code)), 1, "{code:?}");
+        assert_eq!(status_of(&error(code), &click), 1, "{code:?}");
     }
+}
+
+#[test]
+fn the_words_of_a_plain_step_are_checked_before_anything_is_done() {
+    for (command, line) in [
+        ("type", ""),
+        ("key", ""),
+        ("open", ""),
+        ("open", "a b"),
+        ("screenshot", "a b"),
+    ] {
+        let error = parse(command, &words(line)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{command} {line}");
+    }
+    assert!(parse("type", &words("hello")).is_ok());
+    assert!(parse("type", &words("-- --then")).is_ok());
+    assert!(parse("key", &words("ctrl+s Return")).is_ok());
+    assert!(parse("open", &words("TextEdit")).is_ok());
+    assert!(parse("screenshot", &words("")).is_ok());
+    // A key that no keyboard has is found out when it is pressed, which is a step that failed.
+    assert!(parse("key", &words("NoSuchKey")).is_ok());
 }

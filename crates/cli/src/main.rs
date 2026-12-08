@@ -530,7 +530,15 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
                     eprintln!("{step}...");
                 }
             };
-            host.allow(name, &password, &mut said)?;
+            match host.allow(name, &password, &mut said) {
+                Ok(()) => {}
+                // A machine that isn't there or isn't running can't be asked, as in the desktop
+                // commands.
+                Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::NotRunning) => {
+                    return Ok(screen::refused(&error, json, false));
+                }
+                Err(error) => return Err(error),
+            }
             say(format!("{name} lets its guest tools read and work its screen."));
             Ok(json!({ "allowed": name }))
         }
