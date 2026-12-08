@@ -152,10 +152,7 @@ impl<S: Read + Write> Rfb<S> {
     }
 
     pub fn size(&self) -> ScreenSize {
-        ScreenSize {
-            width: self.width,
-            height: self.height,
-        }
+        ScreenSize::pixels(self.width, self.height)
     }
 
     fn request(&mut self, incremental: bool) -> io::Result<()> {
@@ -410,9 +407,9 @@ mod tests {
             events
         });
         let mut rfb = Rfb::connect(client).unwrap();
-        assert_eq!(rfb.size(), ScreenSize { width: 4, height: 2 });
+        assert_eq!(rfb.size(), ScreenSize::pixels(4, 2));
         rfb.capture().unwrap();
-        assert_eq!(rfb.size(), ScreenSize { width: 2, height: 1 });
+        assert_eq!(rfb.size(), ScreenSize::pixels(2, 1));
         assert_eq!(rfb.rgb(), [1, 2, 3, 4, 5, 6]);
         rfb.input(&[
             Input::Pointer {

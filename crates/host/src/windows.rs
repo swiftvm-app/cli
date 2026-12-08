@@ -363,12 +363,18 @@ impl Seed<'_> {
             ),
         ]
         .join("\n");
+        // The account logs in on its own, at every start: the guest's desktop is the screen of
+        // whoever is logged in, and a login screen has no parts for a program to read or work.
+        const AUTO_LOGONS: u32 = 999_999_999;
         let oobe = [
             component("Microsoft-Windows-International-Core", &locales),
             component(
                 "Microsoft-Windows-Shell-Setup",
                 &format!(
-                    "<OOBE><HideEULAPage>true</HideEULAPage><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\
+                    "<AutoLogon><Enabled>true</Enabled><Username>{user}</Username>\
+                     <Password><Value>{password}</Value><PlainText>true</PlainText></Password>\
+                     <LogonCount>{AUTO_LOGONS}</LogonCount></AutoLogon>\
+                     <OOBE><HideEULAPage>true</HideEULAPage><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\
                      <HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\
                      <ProtectYourPC>3</ProtectYourPC></OOBE>\
                      <UserAccounts><LocalAccounts><LocalAccount wcm:action=\"add\">\
@@ -491,7 +497,18 @@ mod tests {
         assert_eq!(answers.matches("<UILanguage>fr-FR</UILanguage>").count(), 3);
         assert_eq!(answers.matches("<UserLocale>fr-FR</UserLocale>").count(), 2);
         assert!(!answers.contains("en-US"));
-        assert!(answers.contains("<Value>p&lt;&amp;&gt;&quot;&apos;</Value>"));
+        // The password is the account's, and the automatic login's.
+        assert_eq!(
+            answers
+                .matches("<Value>p&lt;&amp;&gt;&quot;&apos;</Value>")
+                .count(),
+            2
+        );
+        assert!(
+            answers
+                .contains("<AutoLogon><Enabled>true</Enabled><Username>dev</Username><Password><Value>p&lt;")
+        );
+        assert!(answers.contains("<LogonCount>999999999</LogonCount>"));
         assert!(answers.contains("<Key>VK7JG-NPHTM-C97JM-9MPGT-3V66T</Key>"));
         assert!(answers.contains("BypassTPMCheck"));
         assert!(answers.contains("<ComputerName>dev</ComputerName>"));
@@ -509,6 +526,7 @@ mod tests {
             "UserData",
             "DiskConfiguration",
             "LocalAccount",
+            "AutoLogon",
         ] {
             let opened =
                 answers.matches(&format!("<{tag}>")).count() + answers.matches(&format!("<{tag} ")).count();

@@ -20,10 +20,12 @@ use std::time::{Duration, Instant};
 
 use proto::agent::{Mount, WINDOWS_SHARED};
 use proto::mux::Mux;
+use proto::{Input, ScreenSize};
 use serde_json::{Value, json};
 
 use super::tools::{self, Qemu};
-use super::{DiskAttachment, Engine, Spec, Stopped};
+use super::{DiskAttachment, Engine, Frame, Spec, Stopped};
+use crate::keymap::{self, Action, Button, Held};
 use crate::paths::socket_path;
 use crate::store::Share;
 use crate::{Context, Error, ErrorCode, Result};
@@ -40,9 +42,13 @@ const AGENT_WRITE_LIMIT: Duration = Duration::from_secs(5);
 const AGENT_BUFFER: libc::c_int = 256 * 1024;
 /// How long to wait before connecting to the agent's port again, after that failed.
 const AGENT_RETRY: Duration = Duration::from_secs(1);
-/// How long keys are pressed for the installation disc's boot loader, from the start.
-const KEYS_FOR: Duration = Duration::from_secs(40);
+/// How long keys are pressed for the installation disc's boot loader, from the start: a loaded
+/// computer takes longer than a minute to get to it, and it gives up on a key after a few seconds
+/// and leaves for the UEFI shell.
+const KEYS_FOR: Duration = Duration::from_secs(150);
 const KEY_INTERVAL: Duration = Duration::from_millis(400);
+/// The key that is pressed for it: see [`press_keys`].
+const LOADER_KEY: &str = "right";
 /// What is kept of what QEMU says on its standard error, to say why it failed.
 const ERROR_TAIL: usize = 4096;
 /// This computer, as QEMU's user network shows it to the guest: its loopback address.
@@ -317,6 +323,10 @@ pub(crate) struct Machine {
 
 struct Inner {
     qmp: PathBuf,
+    /// Where QEMU writes the picture of the screen that is asked for.
+    screen: PathBuf,
+    /// The keyboard and the pointer hold what they are told to: one request at a time.
+    desk: Mutex<Desk>,
     agent: PathBuf,
     pid_file: PathBuf,
     program: PathBuf,
@@ -541,6 +551,8 @@ impl Machine {
         Ok(Self {
             inner: Arc::new(Inner {
                 qmp: layout.qmp,
+                screen: spec.directory.join("screen.ppm"),
+                desk: Mutex::new(Desk::default()),
                 agent: layout.agent,
                 pid_file: layout.pid_file,
                 program: qemu.program,
@@ -689,6 +701,15 @@ impl Engine for Machine {
         Ok(())
     }
 
+    fn frame(&self) -> Result<Frame> {
+        let mut desk = self.inner.desk.lock().unwrap();
+        self.inner.frame(&mut desk)
+    }
+
+    fn input(&self, events: &[Input]) -> Result<ScreenSize> {
+        self.inner.input(events)
+    }
+
     /// The drive that Windows maps the folders to, from the server that QEMU's network shows it
     /// this computer's loopback address at.
     fn mounts(&self, shares: &[Share], changed: bool) -> Option<Vec<Mount>> {
@@ -704,9 +725,209 @@ impl Engine for Machine {
     }
 }
 
-/// Presses the space bar now and then for a while, for the boot loader of Microsoft's disc, which
-/// otherwise waits for a key and then boots something else. Windows' setup, which takes over
-/// soon after, has nothing that a space does anything to.
+/// What the keyboard and the pointer of a machine hold, and how large its display was last.
+#[derive(Default)]
+struct Desk {
+    held: Held,
+    size: Option<(u32, u32)>,
+}
+
+/// The picture that `screendump` writes: a PPM, which is a header and then 8-bit RGB.
+fn parse_ppm(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let bad = || failed("QEMU's picture of the screen isn't one that is read.");
+    let mut position = 0;
+    let mut word = || -> Option<&[u8]> {
+        while bytes.get(position)?.is_ascii_whitespace() {
+            position += 1;
+        }
+        let start = position;
+        while !bytes.get(position)?.is_ascii_whitespace() {
+            position += 1;
+        }
+        Some(&bytes[start..position])
+    };
+    let number = |word: Option<&[u8]>| {
+        word.and_then(|word| std::str::from_utf8(word).ok())
+            .and_then(|word| word.parse::<u32>().ok())
+    };
+    if word() != Some(b"P6") {
+        return Err(bad());
+    }
+    let (width, height, maximum) = (number(word()), number(word()), number(word()));
+    let (Some(width), Some(height), Some(255)) = (width, height, maximum) else {
+        return Err(bad());
+    };
+    // One whitespace byte follows the header.
+    let start = position + 1;
+    let length = width as usize * height as usize * 3;
+    match bytes.get(start..start + length) {
+        Some(rgb) if width > 0 && height > 0 => Ok((width, height, rgb.to_vec())),
+        _ => Err(bad()),
+    }
+}
+
+impl Inner {
+    /// The screen as it is now, and how large it is.
+    fn frame(&self, desk: &mut Desk) -> Result<Frame> {
+        let mut qmp = Qmp::connect(&self.qmp)?;
+        _ = std::fs::remove_file(&self.screen);
+        qmp.execute("screendump", json!({ "filename": utf8(&self.screen)? }))
+            .map_err(|error| {
+                if error.message.contains("has not been found") {
+                    return failed(
+                        "This machine runs a QEMU that can't dump its screen: it was built without pixman, as QEMU 11.1.4-1 was. Stop the machine and start it again to take the QEMU that this build downloads, or point SVM_QEMU at a build with pixman.",
+                    );
+                }
+                error
+            })?;
+        let bytes = std::fs::read(&self.screen).at("read", &self.screen);
+        _ = std::fs::remove_file(&self.screen);
+        let (width, height, rgb) = parse_ppm(&bytes?)?;
+        desk.size = Some((width, height));
+        Ok(Frame {
+            size: ScreenSize::pixels(width, height),
+            rgb,
+        })
+    }
+
+    /// The events QEMU takes for what `actions` ask of the keyboard and the pointer.
+    fn events(actions: &[Action], size: (u32, u32)) -> Result<Vec<Value>> {
+        let mut events = Vec::new();
+        for action in actions {
+            match *action {
+                Action::Move { x, y } => {
+                    if x >= size.0 || y >= size.1 {
+                        return Err(Error::new(
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "{x}, {y} is off the screen, which is {}x{}: places go from 0, 0 at its top left.",
+                                size.0, size.1
+                            ),
+                        ));
+                    }
+                    for (axis, value) in [("x", keymap::tablet(x, size.0)), ("y", keymap::tablet(y, size.1))]
+                    {
+                        events.push(json!({ "type": "abs", "data": { "axis": axis, "value": value } }));
+                    }
+                }
+                Action::Button { button, down } => events.push(json!({
+                    "type": "btn",
+                    "data": { "down": down, "button": match button {
+                        Button::Left => "left",
+                        Button::Middle => "middle",
+                        Button::Right => "right",
+                    } },
+                })),
+                Action::Wheel { x, y } => {
+                    for (amount, less, more) in
+                        [(x, "wheel-left", "wheel-right"), (y, "wheel-up", "wheel-down")]
+                    {
+                        if amount == 0 {
+                            continue;
+                        }
+                        let button = if amount < 0 { less } else { more };
+                        for down in [true, false] {
+                            events.push(json!({ "type": "btn", "data": { "down": down, "button": button } }));
+                        }
+                    }
+                }
+                Action::Key { keysym, down } => {
+                    let qcode = keymap::qcode(keysym).ok_or_else(|| failed("A key has no name for QEMU."))?;
+                    events.push(json!({
+                        "type": "key",
+                        "data": { "down": down, "key": { "type": "qcode", "data": qcode } },
+                    }));
+                }
+                Action::Pause { .. } => {}
+            }
+        }
+        Ok(events)
+    }
+
+    fn send(&self, qmp: &mut Qmp, actions: &[Action], size: (u32, u32)) -> Result<()> {
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let events = Self::events(actions, size)?;
+        qmp.execute("input-send-event", json!({ "events": events }))
+            .map(drop)
+    }
+
+    fn input(&self, events: &[Input]) -> Result<ScreenSize> {
+        keymap::typeable(events)?;
+        let mut desk = self.desk.lock().unwrap();
+        let size = match desk.size {
+            Some(size) => size,
+            None => {
+                self.frame(&mut desk)?;
+                desk.size.expect("the picture says it")
+            }
+        };
+        let actions = keymap::translate(events, &mut desk.held);
+        let mut qmp = Qmp::connect(&self.qmp)?;
+        // What comes between two pauses goes in one command.
+        let mut batch = Vec::new();
+        for action in actions {
+            if let Action::Pause { milliseconds } = action {
+                self.send(&mut qmp, &batch, size)?;
+                batch.clear();
+                std::thread::sleep(Duration::from_millis(u64::from(milliseconds.min(10_000))));
+            } else {
+                batch.push(action);
+            }
+        }
+        self.send(&mut qmp, &batch, size)?;
+        Ok(ScreenSize::pixels(size.0, size.1))
+    }
+}
+
+#[cfg(test)]
+mod desk_tests {
+    use super::*;
+
+    #[test]
+    fn a_ppm_is_read() {
+        let mut ppm = b"P6\n2 1\n255\n".to_vec();
+        ppm.extend([1, 2, 3, 4, 5, 6]);
+        let (width, height, rgb) = parse_ppm(&ppm).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgb, [1, 2, 3, 4, 5, 6]);
+        assert!(parse_ppm(b"P6\n2 1\n255\n\x01").is_err());
+        assert!(parse_ppm(b"P5\n2 1\n255\n").is_err());
+    }
+
+    #[test]
+    fn the_pointer_goes_to_the_tablet_and_stays_on_the_screen() {
+        let actions = [
+            Action::Move { x: 0, y: 1 },
+            Action::Button {
+                button: Button::Right,
+                down: true,
+            },
+            Action::Key {
+                keysym: 0xff0d,
+                down: true,
+            },
+            Action::Wheel { x: 0, y: -1 },
+        ];
+        let events = Inner::events(&actions, (4, 2)).unwrap();
+        assert_eq!(events[0]["data"]["axis"], "x");
+        assert_eq!(events[0]["data"]["value"], keymap::tablet(0, 4));
+        assert_eq!(events[1]["data"]["value"], keymap::tablet(1, 2));
+        assert_eq!(events[2]["data"]["button"], "right");
+        assert_eq!(events[3]["data"]["key"]["data"], "ret");
+        assert_eq!(events[4]["data"]["button"], "wheel-up");
+        assert_eq!(events.len(), 6);
+        let off = Inner::events(&[Action::Move { x: 4, y: 0 }], (4, 2)).unwrap_err();
+        assert_eq!(off.code, ErrorCode::InvalidArgument);
+    }
+}
+
+/// Presses a key now and then for a while, for the boot loader of Microsoft's disc, which
+/// otherwise waits for a key and then boots something else. It is an arrow key that is pressed,
+/// as a space presses the Cancel button that Windows' Setup has the keyboard on as soon as it
+/// shows, and asks whether to quit: an arrow does nothing to Setup, which is up before the keys
+/// are over on a quick computer, and the loader takes it for any key.
 fn press_keys(inner: &Inner) {
     let deadline = Instant::now() + KEYS_FOR;
     while Instant::now() < deadline && !inner.state.lock().unwrap().ended {
@@ -714,7 +935,7 @@ fn press_keys(inner: &Inner) {
         if let Ok(mut qmp) = Qmp::connect(&inner.qmp) {
             _ = qmp.execute(
                 "send-key",
-                json!({ "keys": [{ "type": "qcode", "data": "spc" }] }),
+                json!({ "keys": [{ "type": "qcode", "data": LOADER_KEY }] }),
             );
         }
         std::thread::sleep(KEY_INTERVAL);

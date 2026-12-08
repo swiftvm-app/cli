@@ -16,6 +16,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use proto::agent::{Mount, SHARED};
+use proto::{Input, ScreenSize};
 
 use crate::store::{GuestOs, Install, Share};
 use crate::{Error, ErrorCode, Result};
@@ -104,6 +105,28 @@ pub(crate) trait Engine: Send + Sync {
     fn mounts(&self, shares: &[Share], changed: bool) -> Option<Vec<Mount>> {
         Some(mounts(shares, changed))
     }
+
+    /// The guest's display as it is now, for an engine that shows it from outside the guest.
+    /// A Linux guest shows its screen through a VNC server of its own instead ([`crate::screen`]).
+    fn frame(&self) -> Result<Frame> {
+        Err(no_screen())
+    }
+
+    /// Presses keys and moves the pointer on the guest's display, one event after the other, and
+    /// says how large the display is.
+    fn input(&self, _events: &[Input]) -> Result<ScreenSize> {
+        Err(no_screen())
+    }
+}
+
+/// A picture of a guest's display, in 8-bit RGB.
+pub(crate) struct Frame {
+    pub size: ScreenSize,
+    pub rgb: Vec<u8>,
+}
+
+pub(crate) fn no_screen() -> Error {
+    Error::new(ErrorCode::Unsupported, "This machine's engine shows no screen.")
 }
 
 /// A native guest display, serviced by the process main thread.

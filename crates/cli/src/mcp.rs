@@ -179,7 +179,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "vm_look",
-            "A picture of the machine's screen, as a PNG at its full size. Its pixels are the places that the other tools take.",
+            "A picture of the machine's screen, as a PNG. Its pixels are points, which are the places that the other tools take (a Retina Mac's picture is shrunk to them).",
             json!({}),
             &[],
             true,
@@ -245,8 +245,15 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "vm_wait",
-            "Wait until the screen has settled: nothing on it has changed for a moment. Use this rather than sleeping.",
-            json!({"timeout": {"type": "number", "description": "Seconds, 10 by default"}, "look": look}),
+            "Wait for the screen, not the machine (vm_power wait is for that). With no condition, until it has settled: nothing on it has changed for a moment. With text, gone, id or idGone, until that text shows or goes, or that accessibility id shows or goes. Use this rather than sleeping.",
+            json!({
+                "text": {"type": "string", "description": "Wait for this text to show, in any case, whole or in part"},
+                "gone": {"type": "string", "description": "Wait for this text to go"},
+                "id": {"type": "string", "description": "Wait for this accessibility id to show"},
+                "idGone": {"type": "string", "description": "Wait for this accessibility id to go"},
+                "timeout": {"type": "number", "description": "Seconds: 10 to settle, 30 for a condition"},
+                "look": look
+            }),
             &[],
             true,
             None,
@@ -513,10 +520,20 @@ fn button(fields: &Map<String, Value>) -> Result<Button, Problem> {
 }
 
 fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value>) -> Result<Done, Problem> {
+    let done = step_of(host, machine, action, fields)?;
+    // Whatever was done to the screen moves the keyboard on from what the command line's `focus`
+    // gave it, which a Return that follows would otherwise still be taken for.
+    if !matches!(action, "look" | "wait") {
+        _ = host.session(machine).map(|mut session| session.acted());
+    }
+    Ok(done)
+}
+
+fn step_of(host: &Host, machine: &str, action: &str, fields: &Map<String, Value>) -> Result<Done, Problem> {
     let failed = |error: host::Error| error.message;
     match action {
         "look" => {
-            let picture = host.screenshot(machine).map_err(failed)?;
+            let picture = host.screenshot(machine).map_err(failed)?.in_points();
             Ok(Done {
                 text: format!("The screen, {}x{}.", picture.width, picture.height),
                 image: Some(picture.png),
@@ -528,19 +545,30 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if !(1..=3).contains(&count) {
                 return Err("count is 1, 2 or 3.".into());
             }
-            host.click(machine, x, y, button(fields)?, count as u32).map_err(failed)?;
+            host.click(machine, f64::from(x), f64::from(y), button(fields)?, count as u32)
+                .map_err(failed)?;
             Ok(said(format!("Clicked at {x}, {y}.")))
         }
         "move" => {
             let (x, y) = required_place(fields, "target")?;
-            host.move_pointer(machine, x, y).map_err(failed)?;
+            host.move_pointer(machine, f64::from(x), f64::from(y))
+                .map_err(failed)?;
             Ok(said(format!("Moved to {x}, {y}.")))
         }
         "drag" => {
             let from = required_place(fields, "target")?;
             let to = required_place(fields, "to")?;
-            host.drag(machine, from, to, button(fields)?).map_err(failed)?;
-            Ok(said(format!("Dragged from {}, {} to {}, {}.", from.0, from.1, to.0, to.1)))
+            host.drag(
+                machine,
+                (f64::from(from.0), f64::from(from.1)),
+                (f64::from(to.0), f64::from(to.1)),
+                button(fields)?,
+            )
+            .map_err(failed)?;
+            Ok(said(format!(
+                "Dragged from {}, {} to {}, {}.",
+                from.0, from.1, to.0, to.1
+            )))
         }
         "scroll" => {
             let at = place(fields.get("target"), "target")?;
@@ -551,7 +579,13 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if !(1..=100).contains(&amount) {
                 return Err("amount is from 1 to 100.".into());
             }
-            host.scroll(machine, at, direction, amount as u32).map_err(failed)?;
+            host.scroll(
+                machine,
+                at.map(|(x, y)| (f64::from(x), f64::from(y))),
+                direction,
+                amount as u32,
+            )
+            .map_err(failed)?;
             Ok(said("Scrolled."))
         }
         "type" => {
@@ -564,15 +598,33 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
                 .get("keys")
                 .and_then(Value::as_array)
                 .and_then(|keys| keys.iter().map(|key| key.as_str().map(str::to_string)).collect());
-            let keys = keys.filter(|keys| !keys.is_empty()).ok_or_else(|| "Say which keys.".to_string())?;
+            let keys = keys
+                .filter(|keys| !keys.is_empty())
+                .ok_or_else(|| "Say which keys.".to_string())?;
+            // A Mac's Return that follows a `focus` of the command line opens the menu of a pop-up
+            // button, as it does there: this tool has no focus of its own to leave one.
+            if crate::screen::is_return(&keys)
+                && host
+                    .session(machine)
+                    .and_then(|mut session| session.show_menu())
+                    .unwrap_or(false)
+            {
+                return Ok(said("Opened the menu of what has the keyboard."));
+            }
             host.press_keys(machine, &keys).map_err(failed)?;
             Ok(said(format!("Pressed {}.", keys.join(", "))))
         }
         "set" => {
             let (x, y) = required_place(fields, "target")?;
             let text = string(fields, "text").ok_or_else(|| "Say what the field is to hold.".to_string())?;
-            host.click(machine, x, y, Button::Left, 1).map_err(failed)?;
-            let mut keys = vec!["ctrl+a".to_string()];
+            host.click(machine, f64::from(x), f64::from(y), Button::Left, 1)
+                .map_err(failed)?;
+            // Select all is the guest's own chord: a Mac's is not control.
+            let select_all = match host.machine(machine).map_err(failed)?.os {
+                host::GuestOs::Macos => "cmd+a",
+                _ => "ctrl+a",
+            };
+            let mut keys = vec![select_all.to_string()];
             if text.is_empty() {
                 keys.push("Delete".into());
             }
@@ -583,14 +635,29 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             Ok(said(format!("Set the field at {x}, {y}.")))
         }
         "wait" => {
-            for condition in ["text", "gone", "id", "idGone"] {
-                if fields.contains_key(condition) {
-                    return Err(format!(
-                        "Waiting for {condition} needs the screen read as text, which {NAME} can't do yet. Wait without a condition, and look."
-                    ));
-                }
+            // A condition is waited for in the guest's accessibility and the screen's pixels.
+            let wait = condition(fields)?;
+            if let Some(wait) = wait {
+                let seconds = fields
+                    .get("timeout")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(30.0)
+                    .clamp(0.0, 600.0);
+                let waited = host
+                    .session(machine)
+                    .and_then(|mut session| session.until(&wait, Duration::from_secs_f64(seconds)))
+                    .map_err(failed)?;
+                return if waited.met {
+                    Ok(said(waited.message))
+                } else {
+                    Err(waited.message)
+                };
             }
-            let seconds = fields.get("timeout").and_then(Value::as_f64).unwrap_or(10.0).clamp(0.0, 600.0);
+            let seconds = fields
+                .get("timeout")
+                .and_then(Value::as_f64)
+                .unwrap_or(10.0)
+                .clamp(0.0, 600.0);
             let settled = host
                 .wait_for_screen(machine, Duration::from_secs_f64(seconds))
                 .map_err(failed)?;
@@ -608,7 +675,11 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             Ok(said(format!("Opened {}.", shown(&what))))
         }
         "" => Err(format!("A step's action is one of {}.", ACTIONS.join(", "))),
-        other => Err(format!("\"{}\" isn't an action. It is one of {}.", shown(other), ACTIONS.join(", "))),
+        other => Err(format!(
+            "\"{}\" isn't an action. It is one of {}.",
+            shown(other),
+            ACTIONS.join(", ")
+        )),
     }
     .and_then(|done| {
         // A picture of what came of it, once the screen has stopped moving: a wait has seen to
@@ -617,7 +688,7 @@ fn one_step(host: &Host, machine: &str, action: &str, fields: &Map<String, Value
             if action != "wait" {
                 _ = host.wait_for_screen(machine, SETTLE_FOR_LOOK);
             }
-            let picture = host.screenshot(machine).map_err(failed)?;
+            let picture = host.screenshot(machine).map_err(failed)?.in_points();
             return Ok(Done {
                 text: done.text,
                 image: Some(picture.png),
@@ -836,6 +907,26 @@ fn clipboard(host: &Host, machine: &str, arguments: &Map<String, Value>) -> Resu
     }
 }
 
+/// What `vm_wait` is asked to wait for: none of them, or one.
+fn condition(fields: &Map<String, Value>) -> Result<Option<host::elements::Wait>, String> {
+    let mut waits = [
+        (
+            "text",
+            host::elements::Wait::Text as fn(String) -> host::elements::Wait,
+        ),
+        ("gone", host::elements::Wait::Gone),
+        ("id", host::elements::Wait::Id),
+        ("idGone", host::elements::Wait::IdGone),
+    ]
+    .into_iter()
+    .filter_map(|(field, make)| string(fields, field).map(make))
+    .collect::<Vec<_>>();
+    if waits.len() > 1 {
+        return Err("Wait for text, gone, id or idGone, one at a time.".to_string());
+    }
+    Ok(waits.pop())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +1015,18 @@ mod tests {
         assert!(failed.get("error").is_none());
         assert_eq!(failed["result"]["isError"], true);
         assert_eq!(failed["result"]["content"][0]["text"], "No store here.");
+    }
+
+    #[test]
+    fn a_wait_has_one_condition_at_most() {
+        let fields = |value: Value| value.as_object().unwrap().clone();
+        assert!(matches!(condition(&fields(json!({}))), Ok(None)));
+        assert!(matches!(
+            condition(&fields(json!({"gone": "Saving"}))),
+            Ok(Some(host::elements::Wait::Gone(_)))
+        ));
+        assert!(condition(&fields(json!({"text": "a", "gone": "b"}))).is_err());
+        assert!(condition(&fields(json!({"id": "a", "idGone": "b"}))).is_err());
     }
 
     #[test]

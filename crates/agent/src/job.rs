@@ -58,7 +58,7 @@ pub(crate) fn child_command(program: impl AsRef<std::ffi::OsStr>) -> std::io::Re
 }
 
 /// The command that `exec` asks for, ready to start.
-fn command(exec: &Exec) -> Result<Command, Error> {
+pub(crate) fn command(exec: &Exec) -> Result<Command, Error> {
     let Some((program, arguments)) = exec.arguments.split_first() else {
         return Err(Error::new(
             ErrorCode::InvalidArgument,

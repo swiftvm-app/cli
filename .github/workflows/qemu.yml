@@ -144,13 +144,16 @@ jobs:
           value() { sed -n "s/^$1=//p" scripts/build-qemu.sh; }
           version=$(value qemu_version)
           glib=$(value glib_version)
+          pixman=$(value pixman_version)
           slirp=$(value slirp_version)
           curl -fsSL -o "out/qemu-$version.tar.xz" "https://download.qemu.org/qemu-$version.tar.xz"
           curl -fsSL -o "out/glib-$glib.tar.xz" "https://download.gnome.org/sources/glib/${glib%.*}/glib-$glib.tar.xz"
+          curl -fsSL -o "out/pixman-$pixman.tar.gz" "https://cairographics.org/releases/pixman-$pixman.tar.gz"
           curl -fsSL -o "out/libslirp-v$slirp.tar.gz" "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$slirp/libslirp-v$slirp.tar.gz"
           cp scripts/build-qemu.sh config/qemu.entitlements out/
           echo "$(value qemu_sha256)  out/qemu-$version.tar.xz" | sha256sum -c -
           echo "$(value glib_sha256)  out/glib-$glib.tar.xz" | sha256sum -c -
+          echo "$(value pixman_sha256)  out/pixman-$pixman.tar.gz" | sha256sum -c -
           echo "$(value slirp_sha256)  out/libslirp-v$slirp.tar.gz" | sha256sum -c -
           (cd out && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           echo "TAG=qemu-$version-$REVISION" >> "$GITHUB_ENV"
@@ -166,4 +169,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --latest=false \
             --title "QEMU $VERSION for Windows machines ($REVISION)" \
-            --notes "QEMU $VERSION, built by scripts/build-qemu.sh for Windows machines, which download it from here. QEMU is GPL-2.0, glib LGPL-2.1 and libslirp BSD-3-Clause: their sources are attached."
+            --notes "QEMU $VERSION, built by scripts/build-qemu.sh for Windows machines, which download it from here. QEMU is GPL-2.0, glib LGPL-2.1, pixman MIT and libslirp BSD-3-Clause: their sources are attached."

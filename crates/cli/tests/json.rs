@@ -419,3 +419,131 @@ fn legacy_settings_boot_as_linux_and_refuse_a_native_mac_window() {
     assert_eq!(result["error"]["code"], "unsupported");
     std::fs::remove_dir_all(store).unwrap();
 }
+
+#[test]
+fn screen_commands_end_with_the_status_that_says_how() {
+    let status = |test: &str, words: &[&str]| {
+        let (output, value) = run(test, words);
+        (output.status.code(), value["error"]["code"].clone())
+    };
+    // A machine that isn't there can't be asked.
+    assert_eq!(
+        status("look-gone", &["look", "nothing", "--json"]),
+        (Some(125), json!("not-found"))
+    );
+    assert_eq!(
+        status("click-gone", &["click", "nothing", "12", "--json"]),
+        (Some(125), json!("not-found"))
+    );
+    assert_eq!(
+        status(
+            "until-gone",
+            &["until", "nothing", "--text", "Done", "--timeout", "1", "--json"]
+        ),
+        (Some(125), json!("not-found"))
+    );
+    // A command line that is wrong is, before anything is done.
+    assert_eq!(
+        status("click-bare", &["click", "nothing", "--json"]),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status(
+            "until-two",
+            &["until", "nothing", "--text", "a", "--gone", "b", "--json"]
+        ),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status(
+            "then-bad",
+            &["click", "nothing", "12", "--then", "nonsense", "--json"]
+        ),
+        (Some(2), json!("invalid-argument"))
+    );
+    assert_eq!(
+        status("look-bare", &["look", "--json"]),
+        (Some(2), json!("invalid-argument"))
+    );
+}
+
+#[test]
+fn a_chain_that_fails_says_how_far_it_came() {
+    let (output, value) = run(
+        "then-down",
+        &["look", "nothing", "--then", "click", "12", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(125));
+    assert_eq!(value["steps"], json!([]));
+    assert_eq!(value["failed"], 0);
+    assert_eq!(value["error"]["code"], "not-found");
+}
+
+#[test]
+fn allow_needs_a_mac_and_its_password() {
+    let (output, value) = run("allow-bare", &["allow", "nothing", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(value["error"]["code"], "invalid-argument");
+    let (output, value) = run("allow-gone", &["allow", "nothing", "--password", "x", "--json"]);
+    assert_eq!(output.status.code(), Some(125));
+    assert_eq!(value["error"]["code"], "not-found");
+}
+
+/// A machine that is made and isn't running.
+fn stopped(test: &str, os: &str) -> PathBuf {
+    let store = folder(test);
+    let machine = store.join("home/machines/idle");
+    std::fs::create_dir_all(&machine).unwrap();
+    let config = json!({
+        "version": 1, "id": "idle", "image": "debian-13", "name": "idle", "arch": "arm64", "os": os,
+        "cpus": 2, "memory": 1073741824, "disk": {"file": "disk.raw", "format": "raw", "size": 1048576},
+        "mac_address": "02:00:00:00:00:01", "user": "dev", "created": 0
+    });
+    std::fs::write(machine.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    store
+}
+
+#[test]
+fn a_stopped_machine_can_no_more_be_asked_than_a_missing_one() {
+    let store = stopped("stopped", "linux");
+    let status = |words: &[&str]| {
+        let output = command(&store, words).output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value["error"]["code"].clone())
+    };
+    for words in [
+        vec!["look", "idle", "--json"],
+        vec!["click", "idle", "12", "--json"],
+        vec!["type", "idle", "hello", "--json"],
+        vec!["key", "idle", "Return", "--json"],
+        vec!["until", "idle", "--text", "a", "--timeout", "1", "--json"],
+    ] {
+        let (status, code) = status(&words);
+        assert_eq!((status, &code), (Some(125), &json!("not-running")), "{words:?}");
+    }
+    std::fs::remove_dir_all(store).unwrap();
+    let store = stopped("stopped-mac", "macos");
+    let output = command(&store, &["allow", "idle", "--password", "x", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (output.status.code(), &value["error"]["code"]),
+        (Some(125), &json!("not-running"))
+    );
+    std::fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
+fn allow_on_a_machine_that_is_not_a_mac_says_125_as_the_screen_commands_do() {
+    let store = stopped("allow-linux", "linux");
+    let output = command(&store, &["allow", "idle", "--password", "x", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (output.status.code(), &value["error"]["code"]),
+        (Some(125), &json!("unsupported"))
+    );
+    std::fs::remove_dir_all(store).unwrap();
+}

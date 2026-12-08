@@ -4,22 +4,26 @@
 //! programs may read and change at the same time, and each running machine has a process of its
 //! own ([`process`]) that is reached over a socket. [`Host`] puts the two together.
 
+mod allow;
 mod client;
 mod console;
 mod desktop;
 mod download;
+pub mod elements;
 mod engine;
 mod guest;
 mod host;
 mod images;
 mod import;
 mod iso;
+mod keymap;
 mod keys;
 mod layers;
 mod lock;
 mod mac_storage;
 mod mac_tools;
 mod microsoft;
+mod ocr;
 mod paths;
 mod png;
 pub mod process;
@@ -29,6 +33,7 @@ mod saved;
 mod screen;
 mod scripts;
 mod seed;
+mod session;
 mod shares;
 mod store;
 mod webdav;
@@ -46,6 +51,7 @@ pub use proto::relay::relay;
 pub use proto::{Error, ErrorCode, Input, NAME, Result, SCREEN_PORT, ScreenSize};
 pub use saved::ImageKind;
 pub use scripts::built_in as setup_scripts;
+pub use session::{Acted, Looked, Session};
 pub use shares::{ShareInfo, guest_path as shared_path};
 pub use store::{Automatic, Config, DiskConfig, DiskFormat, GuestOs, Install, Share, Snapshot, Store};
 

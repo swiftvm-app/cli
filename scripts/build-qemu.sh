@@ -4,7 +4,8 @@
 # and <folder>/edk2-*.fd. Releases publish them (.github/workflows/qemu.yml), and machines download
 # them into the cache the first time they need them.
 #
-# glib and libslirp, which QEMU needs, are built first as static libraries. On Linux the program is
+# glib, pixman and libslirp, which QEMU needs, are built first as static libraries. Without pixman
+# QEMU has no screendump, and the host can't see a Windows machine's screen. On Linux the program is
 # fully static, built in an Alpine container for this computer's processor, with Docker, unless this
 # runs in Alpine already. On a Mac it uses the system's libraries alone and is signed, ad hoc
 # unless SIGN_IDENTITY names a certificate, with the entitlement that Hypervisor.framework needs.
@@ -15,6 +16,8 @@ qemu_version=11.1.4
 qemu_sha256=2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
 glib_version=2.90.2
 glib_sha256=edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd
+pixman_version=0.46.4
+pixman_sha256=d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c
 slirp_version=4.9.8
 slirp_sha256=8e6419aba575d9b35a188ae3c1f2c4ba5140469100823561122bd890e5b94bae
 alpine=alpine:3.22
@@ -81,6 +84,12 @@ quiet meson setup glib-build "glib-$glib_version" --prefix="$prefix" $static \
     -Ddocumentation=false -Dsysprof=disabled -Dlibmount=disabled -Dselinux=disabled -Dxattr=false
 quiet meson install -C glib-build
 
+fetch "https://cairographics.org/releases/pixman-$pixman_version.tar.gz" pixman.tar.gz "$pixman_sha256"
+tar xzf pixman.tar.gz
+quiet meson setup pixman-build "pixman-$pixman_version" --prefix="$prefix" $static \
+    -Dtests=disabled -Ddemos=disabled -Dgtk=disabled -Dlibpng=disabled
+quiet meson install -C pixman-build
+
 fetch "https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v$slirp_version/libslirp-v$slirp_version.tar.gz" slirp.tar.gz "$slirp_sha256"
 tar xzf slirp.tar.gz
 quiet meson setup slirp-build "libslirp-v$slirp_version" --prefix="$prefix" $static
@@ -107,7 +116,7 @@ mkdir qemu-build
 cd qemu-build
 quiet "../qemu-$qemu_version/configure" --prefix="$prefix" --target-list="$arch-softmmu" \
     --without-default-features --disable-docs --disable-tools --disable-werror \
-    --enable-slirp "$@"
+    --enable-slirp --enable-pixman "$@"
 quiet make -j"$(getconf _NPROCESSORS_ONLN)"
 quiet make install
 cd "$work"

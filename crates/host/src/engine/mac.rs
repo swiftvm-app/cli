@@ -4,6 +4,8 @@
 //! there, and reports back there. A native guest window lives on the process main thread.
 
 #[cfg(target_arch = "aarch64")]
+mod desk;
+#[cfg(target_arch = "aarch64")]
 pub(super) mod guest;
 #[cfg(target_arch = "aarch64")]
 mod window;
@@ -483,6 +485,21 @@ impl Machine {
         Ok(Self(inner))
     }
 
+    /// Does `work` with the display, for a guest that has one to read: a Mac, in a login session.
+    #[cfg(target_arch = "aarch64")]
+    fn display<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.0.os != GuestOs::Macos {
+            return Err(super::no_screen());
+        }
+        if !desk::is_open() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "This Mac has no login session to draw the guest's display in: the machine was started from one that has none, such as over ssh. Start it from a terminal on the Mac itself.",
+            ));
+        }
+        work()
+    }
+
     /// Runs `work` on the machine's queue and waits for what it reports, for `limit` at most.
     fn ask<T: Send + 'static>(
         &self,
@@ -501,10 +518,26 @@ impl Machine {
 impl Engine for Machine {
     #[cfg(target_arch = "aarch64")]
     fn open_window(&self, title: &str) -> Result<Option<Box<dyn super::Window>>> {
-        if self.0.gui {
-            return Ok(Some(Box::new(window::Display::open(&self.0.machine, title)?)));
+        // A Mac guest's screen and input are reached through a view of its display, which takes
+        // a login session on this Mac to draw in: without one there are none.
+        if self.0.os == GuestOs::Macos && (self.0.gui || desk::has_session()) {
+            return Ok(Some(Box::new(window::Display::open(
+                &self.0.machine,
+                title,
+                self.0.gui,
+            )?)));
         }
         Ok(None)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn frame(&self) -> Result<super::Frame> {
+        self.display(|| desk::frame(guest::DISPLAY_SCALE))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn input(&self, events: &[proto::Input]) -> Result<proto::ScreenSize> {
+        self.display(|| desk::input(events, guest::DISPLAY_SCALE))
     }
 
     fn start(&self) -> Result<()> {

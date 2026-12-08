@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use proto::agent::{Job, SetupState};
-use proto::{Request, Response, State, Status};
+use proto::{Request, Response, ScreenSize, State, Status};
 use serde::{Deserialize, Serialize};
 
 use crate::console::Console;
@@ -73,6 +73,32 @@ struct Phase {
     failure: Option<String>,
 }
 
+/// How a Mac's display was measured in points, which its agent says.
+#[derive(Default)]
+struct Points {
+    /// The width of the display in pixels and the scale that the guest's size in points gave it.
+    measured: Option<(u32, f64)>,
+    /// The agent is being asked.
+    asking: bool,
+    /// When it was last asked, which is not asked again before [`POINTS_RETRY`].
+    asked: Option<Instant>,
+}
+
+/// How long after an agent that didn't say how large the display is it is not asked again.
+const POINTS_RETRY: Duration = Duration::from_secs(30);
+
+/// The scale of a display `width` pixels wide, from the points that the guest says it has.
+fn measure_scale(directory: &std::path::Path, width: u32) -> Option<f64> {
+    let config = crate::Config::load(directory).ok()?;
+    let job = proto::agent::Job::Trust(proto::agent::Trust {
+        user: config.user,
+        prompt: false,
+    });
+    let said = crate::desktop::run_desktop_job(directory, &job).ok()?;
+    let trusted = serde_json::from_slice::<proto::desktop::Trusted>(&said).ok()?;
+    crate::desktop::scale_of(width, trusted.display?[0])
+}
+
 struct Service {
     os: GuestOs,
     engine: Box<dyn Engine>,
@@ -89,6 +115,8 @@ struct Service {
     shared: Arc<Shared>,
     /// Requests that haven't been answered yet.
     answering: AtomicUsize,
+    /// The width of the display in pixels and the scale that the guest's size in points gave it.
+    points: Arc<Mutex<Points>>,
 }
 
 struct Shared {
@@ -225,6 +253,59 @@ impl Service {
         }
     }
 
+    /// The guest's screen as a PNG: a Linux guest's desktop shows it through its VNC server, and
+    /// the engine of any other shows its guest's display from outside.
+    fn picture(&self) -> Result<(ScreenSize, Vec<u8>)> {
+        if self.os == GuestOs::Linux {
+            return self.screen.screenshot();
+        }
+        let frame = self.engine.frame()?;
+        let png = crate::png::encode(frame.size.width, frame.size.height, &frame.rgb);
+        Ok((self.counted(frame.size), png))
+    }
+
+    /// Sends events to the guest's keyboard and pointer.
+    fn input(&self, events: &[proto::Input]) -> Result<ScreenSize> {
+        if self.os == GuestOs::Linux {
+            return self.screen.input(events);
+        }
+        self.engine.input(events).map(|size| self.counted(size))
+    }
+
+    /// `size` with its pixels counted in points as the guest counts them, which a Mac says: its
+    /// agent tells how large the main display is in points, and the picture's width over that
+    /// is the scale. The agent is asked in the background, never while a request waits for it,
+    /// which an agent that doesn't answer takes half a minute over: what the engine said stands
+    /// until it has, and where it didn't, for a while before it is asked again.
+    fn counted(&self, size: ScreenSize) -> ScreenSize {
+        if self.os != GuestOs::Macos {
+            return size;
+        }
+        let mut points = self.points.lock().unwrap();
+        if let Some((pixels, scale)) = points.measured
+            && pixels == size.width
+        {
+            return ScreenSize { scale, ..size };
+        }
+        let waiting = points.asked.is_some_and(|at| at.elapsed() < POINTS_RETRY);
+        if points.asking || waiting {
+            return size;
+        }
+        points.asking = true;
+        points.asked = Some(Instant::now());
+        drop(points);
+        let (directory, width, shared) = (self.directory.clone(), size.width, self.points.clone());
+        std::thread::spawn(move || {
+            let scale = measure_scale(&directory, width);
+            let mut points = shared.lock().unwrap();
+            points.asking = false;
+            if let Some(scale) = scale {
+                points.measured = Some((width, scale));
+            }
+        });
+        size
+    }
+
     /// Answers the requests of one connection.
     fn answer(&self, mut stream: UnixStream) {
         if proto::welcome(&mut stream, env!("CARGO_PKG_VERSION")).is_err() {
@@ -259,13 +340,8 @@ impl Service {
                         Err(error) => Response::failed(error),
                     }
                 }
-                Request::Console | Request::Screenshot | Request::Input { .. }
-                    if self.os == GuestOs::Macos =>
-                {
+                Request::Console if self.os == GuestOs::Macos => {
                     Response::failed(crate::desktop::native_display())
-                }
-                Request::Screenshot | Request::Input { .. } if self.os == GuestOs::Windows => {
-                    Response::failed(crate::desktop::no_windows_screen())
                 }
                 Request::Console if self.shared.state() == State::Stopped => stopped(),
                 Request::Connect { .. } | Request::Screenshot | Request::Input { .. } | Request::Shares
@@ -284,13 +360,14 @@ impl Service {
                     }
                     Err(error) => Response::failed(error),
                 },
-                Request::Screenshot => match self.screen.screenshot() {
+                Request::Screenshot => match self.picture() {
                     Ok((size, png)) => {
                         let response = Response {
                             screen: Some(size),
                             screenshot: Some(proto::Screenshot {
                                 width: size.width,
                                 height: size.height,
+                                scale: size.scale,
                                 size: png.len() as u64,
                             }),
                             ..Response::done(None)
@@ -304,7 +381,7 @@ impl Service {
                     Ok(()) => Response::done(None),
                     Err(error) => Response::failed(error),
                 },
-                Request::Input { events } => match self.screen.input(&events) {
+                Request::Input { events } => match self.input(&events) {
                     Ok(size) => Response {
                         screen: Some(size),
                         ..Response::done(None)
@@ -685,7 +762,17 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         Box::new(move |failure| shared.stopped(failure))
     })?;
 
-    let window = engine.open_window(&config.name)?;
+    // A window that was asked for (--gui) is one to fail the start for. The view that the screen
+    // commands read a Mac's display through is no such thing: without it the machine runs
+    // headless, as it did before there was one.
+    let window = match engine.open_window(&config.name) {
+        Ok(window) => window,
+        Err(error) if !gui => {
+            log(&format!("Couldn't set up the view of the display: {error}"));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let forget = || {
         _ = std::fs::remove_file(&socket);
         _ = std::fs::remove_file(&vnc);
@@ -736,6 +823,7 @@ fn serve(directory: &Path, gui: bool, told: &mut bool) -> Result<()> {
         screen: Screen::new(directory),
         shared,
         answering: AtomicUsize::new(0),
+        points: Arc::default(),
         unmounted: AtomicBool::new(true),
         stale: AtomicBool::new(false),
     });
@@ -880,6 +968,52 @@ fn finish_windows_install(service: &Service) {
     }
 }
 
+/// Lets the agent read and work the guest's screen, as the person who made the machine would
+/// in System Settings. It is tried a few times, and then left: a machine whose screen can't be
+/// read is still a machine, and `allow` does it later.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn allow_screen(service: &Service, password: &str) {
+    const ATTEMPTS: usize = 3;
+    let Ok(config) = Config::load(&service.directory) else {
+        return;
+    };
+    let Ok(host) = crate::Host::open() else { return };
+    // A desktop to read is one that is logged in: the Mac signs its account in by itself from
+    // now on, in this machine and in every machine of an image saved from it.
+    match host.sign_in_automatically(&config.name, &config.user, password) {
+        Ok(()) => log("The Mac signs in by itself."),
+        Err(error) => log(&format!(
+            "Couldn't have the Mac sign in by itself: {}",
+            error.message
+        )),
+    }
+    for attempt in 1..=ATTEMPTS {
+        if service.shared.state() != State::Running {
+            return;
+        }
+        match host.allow(&config.name, password, &mut |step| log(&format!("{step}."))) {
+            Ok(()) => {
+                log("The guest tools may read and work the screen.");
+                return;
+            }
+            Err(error) => {
+                log(&format!(
+                    "Couldn't allow the guest tools to read the screen (attempt {attempt} of {ATTEMPTS}): {}",
+                    error.message
+                ));
+                if service.shared.wait_until_stopped(Duration::from_secs(10)) {
+                    return;
+                }
+            }
+        }
+    }
+    log(&format!(
+        "The screen of this machine can't be read as parts until it is allowed: run {} allow {} --password <password>.",
+        proto::NAME,
+        config.name
+    ));
+}
+
 /// A first boot may spend several minutes in Setup Assistant before SSH accepts connections.
 /// Keep the credentials for retry on the next start if setup is interrupted.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -892,6 +1026,10 @@ fn install_mac_tools(service: &Service, user: &str, password: &str, link: &mut c
     loop {
         if service.shared.state() == State::Running {
             if guest::info(&service.directory).is_ok() {
+                // The agent can read the screen of a guest only once the guest's user has allowed
+                // it. The setup isn't done before that: a machine saved as an image with the grant
+                // missing would make every machine of it ask again.
+                allow_screen(service, password);
                 match std::fs::remove_file(&path) {
                     Ok(()) => return,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,

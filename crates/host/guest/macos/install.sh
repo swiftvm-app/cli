@@ -21,3 +21,7 @@ plist=/Library/LaunchDaemons/$label.plist
 /bin/launchctl bootout "system/$label" >/dev/null 2>&1 || true
 /bin/launchctl enable "system/$label"
 /bin/launchctl bootstrap system "$plist"
+# The agent also runs in the session of whoever is logged in, where the screen can be read. The
+# agent puts that in place itself when it is first asked to read the screen; doing it here has it
+# there for the first login after setup. Without it the agent still works, and does that later.
+"$helpers/$label" session-install "$user" || true

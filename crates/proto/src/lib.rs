@@ -5,6 +5,7 @@
 pub mod agent;
 mod control;
 pub mod copy;
+pub mod desktop;
 mod error;
 pub mod mux;
 pub mod relay;

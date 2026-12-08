@@ -45,7 +45,63 @@ fn main() {
             built,
             false,
         );
+        sign_macos_agent(&root, &out.join("agent-macos"));
     }
+}
+
+/// Signs the Mac guest's agent, which macOS has the guest's user allow to read the screen and
+/// work it, under an identifier of its own: what the allowance is kept for is the program's
+/// signature, and where the program is.
+///
+/// A release signs with the certificate that `SIGN_IDENTITY` names, the same for every build,
+/// so the allowance stays when a newer build replaces the agent, as it does in every guest
+/// that updates. Without it the signature is ad hoc, and macOS would know the program by its own
+/// hash: each local build would be another program, with the allowance of the one before left
+/// in the list but not matching it. So an ad hoc signature gets a requirement of its own, the
+/// identifier alone, which the next build meets too. That lets any program with the identifier
+/// have the allowance, which is no harm in a guest that is made for trying things, and a
+/// release doesn't do it. The certificate is never used unless `SIGN_IDENTITY` is set.
+fn sign_macos_agent(root: &Path, program: &Path) {
+    println!("cargo::rerun-if-env-changed=SIGN_IDENTITY");
+    let identity = std::env::var("SIGN_IDENTITY")
+        .ok()
+        .filter(|identity| !identity.is_empty());
+    let identifier = format!("app.swiftvm.{}-agent", product_name(root));
+    let mut command = Command::new("codesign");
+    command
+        .args(["--force", "--options", "runtime", "--identifier"])
+        .arg(&identifier)
+        .arg("--sign")
+        .arg(identity.as_deref().unwrap_or("-"));
+    if identity.is_some() {
+        command.arg("--timestamp");
+    } else {
+        // An ad hoc signature can't carry Apple's timestamp.
+        command
+            .arg("-r")
+            .arg(format!("=designated => identifier \"{identifier}\""));
+    }
+    command.arg(program);
+    let status = command.status().expect("codesign can be started");
+    assert!(status.success(), "Couldn't sign the Mac guest's agent");
+}
+
+/// `name` under `[workspace.metadata]` in the workspace's `Cargo.toml`.
+fn product_name(root: &Path) -> String {
+    let text =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("the workspace's Cargo.toml can be read");
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[workspace.metadata]"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            return value.trim().trim_matches('"').to_string();
+        }
+    }
+    panic!("the workspace's Cargo.toml has no `name` under [workspace.metadata]");
 }
 
 /// The Windows agent for this processor, or an empty file if it can't be built here.

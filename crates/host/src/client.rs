@@ -153,7 +153,24 @@ fn ask_for(directory: &Path, request: &Request, patience: Duration) -> Result<(U
         .map_err(|error| not_answering(directory, error))?
         .ok_or_else(|| not_answering(directory, "it hung up"))?;
     stream.set_read_timeout(None).context("set a time limit")?;
-    Ok((stream, response.checked()?))
+    let screen = matches!(request, Request::Screenshot | Request::Input { .. });
+    Ok((stream, response.checked().map_err(|error| older(screen, error))?))
+}
+
+/// What an older build's process said that it couldn't do, which this one can: those builds
+/// answered the screen's requests for a Mac with the way to its display, and for a Windows
+/// machine that it had none yet. Starting the machine again is what changes that.
+fn older(screen: bool, error: Error) -> Error {
+    let old = ["Use start --gui", "no screen to show yet"];
+    if screen && error.code == ErrorCode::Unsupported && old.iter().any(|said| error.message.contains(said)) {
+        return Error::new(
+            ErrorCode::Protocol,
+            format!(
+                "The machine was started by an older build of {NAME}, which can't reach its screen. Stop it and start it again with this one."
+            ),
+        );
+    }
+    error
 }
 
 /// The version of the control protocol that has the screen's requests.

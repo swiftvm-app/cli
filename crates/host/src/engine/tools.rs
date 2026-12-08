@@ -64,9 +64,9 @@ const FIRMWARE: Pinned = if cfg!(target_arch = "aarch64") {
 /// The release of this repository that QEMU, which runs Windows machines, is downloaded from. Its
 /// files are built by scripts/build-qemu.sh, and published with their checksums by
 /// .github/workflows/qemu.yml, which tags the release so.
-const QEMU_RELEASE: &str = "https://github.com/swiftvm-app/cli/releases/download/qemu-11.1.4-1";
+const QEMU_RELEASE: &str = "https://github.com/swiftvm-app/cli/releases/download/qemu-11.1.4-2";
 /// The folder of the cache that it goes in, of its own for each release.
-const QEMU_FOLDER: &str = "engine/qemu-11.1.4-1";
+const QEMU_FOLDER: &str = "engine/qemu-11.1.4-2";
 
 /// QEMU's program, as it is called, and on which system it runs.
 const QEMU_PROGRAM: &str = if cfg!(target_arch = "aarch64") {
@@ -189,9 +189,9 @@ fn qemu_assets() -> [(String, &'static str); 3] {
 /// changed in the release, with its listed checksum, is still refused.
 fn qemu_sha256(asset: &str) -> Option<&'static str> {
     Some(match asset {
-        "qemu-system-aarch64-macos.zst" => "c9c29c15a246b510b2f193a2ded6b055803e9aa57b70a944f6ef3082c891e7ec",
-        "qemu-system-aarch64-linux.zst" => "e5baa3cdaa9937ac5b840036bf1221dc7c678d46318ca8db7af6723477cae8dd",
-        "qemu-system-x86_64-linux.zst" => "764da90e15fb2a1ce5d927cf19cbce4b29611697f5aa317c1deab60a8ae6f28f",
+        "qemu-system-aarch64-macos.zst" => "52dcf8c0e77a36ae6c77ad89cb2f95fc711b6a23e7aec84330ef0884d648a89f",
+        "qemu-system-aarch64-linux.zst" => "f26f774ac31be76ee23c67eadff0643545ccada8508b0d845c06c2d905d7f16d",
+        "qemu-system-x86_64-linux.zst" => "b063fe2c58cb51db33d86753942dbfda2a8c1d3c4074fcac8f6363d106cf68f9",
         "edk2-aarch64-code.fd.zst" => "093b6e33251b84e5c0247a7d88c2c623301c13146698a009e3c28beeeee7a513",
         "edk2-arm-vars.fd.zst" => "aa66876fd0b54e1e1878dc48e0747babfb2959535d1d7d0625bb7d96b1cd7bdd",
         "edk2-x86_64-code.fd.zst" => "f108878f3e8e44bd61bbc416cc6ef40d0a0ae4ad3a3d5452a5aa394b2704de04",

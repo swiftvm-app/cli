@@ -7,6 +7,7 @@ mod guest;
 mod help;
 mod image;
 mod mcp;
+mod screen;
 mod ui;
 mod watch;
 
@@ -510,9 +511,41 @@ fn run(command: &str, words: &[String], json: bool) -> Result<Done> {
             return guest::run(command, words, json);
         }
         "disk" => return disk::run(words, json),
-        "vnc" | "screenshot" | "click" | "move" | "drag" | "scroll" | "type" | "key" | "open"
-        | "clipboard" => {
-            return desktop::run(command, words, json);
+        "vnc" => return desktop::run(command, words, json),
+        command if screen::COMMANDS.contains(&command) => return screen::run(command, words, json),
+        "allow" => {
+            let arguments = Arguments::parse(words, &["password"], &[])?;
+            let name = arguments.subject("machine")?;
+            let Some(password) = arguments.value("password") else {
+                return Err(invalid(
+                    "Say the account's password: allow <machine> --password <password>.",
+                ));
+            };
+            let host = Host::open()?;
+            // What is being done goes to the error output, so that the result stays clean.
+            let mut said = |step: &str| {
+                if json {
+                    json_note(json!({ "progress": "allowing", "step": step }));
+                } else {
+                    eprintln!("{step}...");
+                }
+            };
+            match host.allow(name, &password, &mut said) {
+                Ok(()) => {}
+                // A machine that isn't there or isn't running can't be asked, and one that isn't a
+                // Mac has nothing to allow, as in the desktop commands, which say 125.
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::NotFound | ErrorCode::NotRunning | ErrorCode::Unsupported
+                    ) =>
+                {
+                    return Ok(screen::refused(&error, json, false));
+                }
+                Err(error) => return Err(error),
+            }
+            say(format!("{name} lets its guest tools read and work its screen."));
+            Ok(json!({ "allowed": name }))
         }
         "mcp" => return mcp::run(words),
         "watch" => return watch::run(words, json),
